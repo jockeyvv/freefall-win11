@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -14,6 +15,7 @@ namespace Freefall.Desktop
         private static readonly Color Accent = DesktopTheme.Blue;
         private static readonly Color Danger = DesktopTheme.Danger;
         private static readonly Color Surface = Color.FromArgb(240, 247, 255);
+        private const string HomeExample = "例如：打开计算器，计算 17 × 23 并核对结果。";
 
         private readonly TextBox task = Input(true);
         private readonly TextBox target = Input(false);
@@ -33,10 +35,34 @@ namespace Freefall.Desktop
         private bool checking;
         private readonly Button pause = ButtonWith("暂停", Secondary);
         private readonly Button stop = ButtonWith("紧急停止", Danger);
-        private readonly TextBox log = Input(true);
         private readonly Label status = Caption("就绪");
+        private readonly Label conversationTitle = SectionTitle("新会话");
         private readonly Label providerSummary = Caption(string.Empty);
         private readonly Button settingsToggle = ButtonWith("模型设置", Secondary);
+        private readonly Button sidebarToggle = ButtonWith("收起列表", Secondary);
+        private readonly Button logo = new Button { Text = "Freefall", AutoSize = true, FlatStyle = FlatStyle.Flat,
+            BackColor = Color.Transparent, ForeColor = Ink, AccessibleName = "Freefall 返回首页", Cursor = Cursors.Hand };
+        private readonly Button newConversation = ButtonWith("＋ 新会话", Accent);
+        private readonly ListBox conversationList = new ListBox { Dock = DockStyle.Fill, BorderStyle = BorderStyle.None,
+            DrawMode = DrawMode.OwnerDrawFixed, IntegralHeight = false, BackColor = Color.White };
+        private readonly FlowLayoutPanel timeline = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoScroll = true,
+            FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Color.White, Padding = new Padding(2), Margin = Padding.Empty };
+        private readonly ConversationStore conversationStore;
+        private readonly TakeoverIndicator takeoverIndicator = new TakeoverIndicator();
+        private readonly List<Conversation> conversations = new List<Conversation>();
+        private Conversation selectedConversation;
+        private ConversationTurn activeTurn;
+        private ConversationTurnView activeView;
+        private Control homeHero;
+        private Control activityPane;
+        private Label composerExample;
+        private TableLayoutPanel pageLayout;
+        private TableLayoutPanel composerLayout;
+        private Control sidebarPane;
+        private bool sidebarVisible = true;
+        private bool homeMode = true;
+        private bool updatingConversationList;
+        private bool historySaveFailed;
         private TableLayoutPanel workspaceColumns;
         private Control settingsPane;
         private Panel workArea;
@@ -51,21 +77,23 @@ namespace Freefall.Desktop
         private bool taskRunning;
         private bool stopping;
         private bool closing;
+        private bool indicatorUnavailable;
         private string terminalState;
         private string lastError;
 
-        internal MainForm() : this(CredentialCache.ForCurrentUser()) { }
+        internal MainForm() : this(CredentialCache.ForCurrentUser(), ConversationStore.ForCurrentUser()) { }
 
-        internal MainForm(CredentialCache cache)
+        internal MainForm(CredentialCache cache, ConversationStore store)
         {
             credentialCache = cache;
+            conversationStore = store;
             Text = "Freefall 桌面操作";
             Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Font = new Font("Microsoft YaHei UI", 10.0f);
             BackColor = Surface;
             ForeColor = Ink;
             AutoScaleMode = AutoScaleMode.Dpi;
-            ClientSize = new Size(1130, 760);
+            ClientSize = new Size(1230, 790);
             MinimumSize = new Size(920, 690);
             StartPosition = FormStartPosition.CenterScreen;
             KeyPreview = true;
@@ -88,12 +116,6 @@ namespace Freefall.Desktop
             task.BorderStyle = BorderStyle.None;
             task.BackColor = Color.White;
             task.Font = new Font(Font.FontFamily, 12f);
-            log.AccessibleName = "任务状态与执行日志";
-            log.ReadOnly = true;
-            log.ScrollBars = ScrollBars.Vertical;
-            log.BorderStyle = BorderStyle.None;
-            log.BackColor = Color.FromArgb(248, 251, 255);
-            log.TextChanged += (sender, args) => ReflowWorkspace();
             status.AutoEllipsis = true;
             status.Dock = DockStyle.Fill;
 
@@ -146,8 +168,36 @@ namespace Freefall.Desktop
             };
             stop.Click += (sender, args) => StopTask();
             settingsToggle.Click += (sender, args) => SetSettingsVisible(!settingsVisible);
+            sidebarToggle.Click += (sender, args) =>
+            {
+                if (homeMode)
+                {
+                    var recent = conversations.OrderByDescending(c => c.UpdatedUtc).FirstOrDefault();
+                    if (recent != null) SelectConversation(recent);
+                }
+                else SetSidebarVisible(!sidebarVisible);
+            };
+            logo.Click += (sender, args) => NewConversation();
+            newConversation.Click += (sender, args) => NewConversation();
+            conversationList.SelectedIndexChanged += (sender, args) =>
+            {
+                if (!updatingConversationList && conversationList.SelectedItem is Conversation)
+                    SelectConversation((Conversation)conversationList.SelectedItem);
+            };
+            task.KeyDown += (sender, args) =>
+            {
+                if (args.Control && args.KeyCode == Keys.Enter && start.Enabled)
+                {
+                    args.SuppressKeyPress = true;
+                    StartTask();
+                }
+            };
             Resize += (sender, args) => PauseWhenPanelIsVisible();
             FormClosing += OnClosing;
+            FormClosed += (sender, args) => takeoverIndicator.Dispose();
+            try { conversations.AddRange(conversationStore.Load()); }
+            catch (Exception) { SetStatus("无法读取本地会话历史。"); }
+            ShowHome();
             RestoreCredential(true);
             SetSettingsVisible(((Provider)provider.SelectedItem).Id == null);
             UpdateControls();
@@ -156,21 +206,24 @@ namespace Freefall.Desktop
         private Control BuildLayout()
         {
             var backdrop = new WorkspaceBackdrop { Dock = DockStyle.Fill };
-            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(30, 18, 30, 12), ColumnCount = 1, RowCount = 3, BackColor = Color.Transparent };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(22, 14, 22, 10), ColumnCount = 1, RowCount = 3, BackColor = Color.Transparent };
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 50));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
             backdrop.Controls.Add(layout);
 
-            var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent };
+            var header = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 4, RowCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent };
+            header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            var wordmark = Caption("Freefall");
-            wordmark.Font = new Font("Segoe UI", 19, FontStyle.Bold);
-            wordmark.ForeColor = Ink;
-            wordmark.Anchor = AnchorStyles.Left;
-            wordmark.Margin = Padding.Empty;
+            logo.Font = new Font("Segoe UI", 19, FontStyle.Bold);
+            logo.FlatAppearance.BorderSize = 0;
+            logo.FlatAppearance.MouseOverBackColor = Secondary;
+            logo.FlatAppearance.MouseDownBackColor = Color.FromArgb(211, 228, 250);
+            logo.UseVisualStyleBackColor = false;
+            logo.Anchor = AnchorStyles.Left;
+            logo.Margin = new Padding(0, 0, 12, 0);
             providerSummary.AutoSize = false;
             providerSummary.AutoEllipsis = true;
             providerSummary.Dock = DockStyle.Fill;
@@ -178,24 +231,35 @@ namespace Freefall.Desktop
             providerSummary.Margin = new Padding(16, 0, 14, 0);
             settingsToggle.Anchor = AnchorStyles.Right;
             settingsToggle.Margin = Padding.Empty;
-            header.Controls.Add(wordmark, 0, 0);
-            header.Controls.Add(providerSummary, 1, 0);
-            header.Controls.Add(settingsToggle, 2, 0);
+            sidebarToggle.MinimumSize = new Size(108, 34);
+            sidebarToggle.Anchor = AnchorStyles.Left;
+            sidebarToggle.Margin = new Padding(0, 0, 16, 0);
+            header.Controls.Add(logo, 0, 0);
+            header.Controls.Add(sidebarToggle, 1, 0);
+            header.Controls.Add(providerSummary, 2, 0);
+            header.Controls.Add(settingsToggle, 3, 0);
             layout.Controls.Add(header, 0, 0);
 
-            workspaceColumns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent };
+            workspaceColumns = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 1, Margin = Padding.Empty, BackColor = Color.Transparent };
+            workspaceColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, ScaleWidth(232)));
             workspaceColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             workspaceColumns.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 0));
+            sidebarPane = BuildSidebar();
+            workspaceColumns.Controls.Add(sidebarPane, 0, 0);
             workArea = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Color.Transparent };
             workspaceContent = BuildWorkspace();
             workArea.Controls.Add(workspaceContent);
             workArea.Resize += (sender, args) => ReflowWorkspace();
-            workspaceColumns.Controls.Add(workArea, 0, 0);
+            workspaceColumns.Controls.Add(workArea, 1, 0);
             settingsPane = BuildSettingsPane();
-            workspaceColumns.Controls.Add(settingsPane, 1, 0);
+            workspaceColumns.Controls.Add(settingsPane, 2, 0);
             layout.Controls.Add(workspaceColumns, 0, 1);
+            workspaceColumns.SizeChanged += (sender, args) =>
+            {
+                if (!homeMode && settingsVisible && sidebarVisible && workspaceColumns.Width < ScaleWidth(1080)) SetSidebarVisible(false);
+            };
 
-            var hint = Caption("连按两次 Esc 可停止任务  ·  恢复控制面板时自动暂停");
+            var hint = Caption("Ctrl+Enter 发送  ·  连按两次 Esc 可停止任务  ·  恢复控制面板时自动暂停");
             hint.AutoSize = false;
             hint.Dock = DockStyle.Fill;
             hint.TextAlign = ContentAlignment.MiddleCenter;
@@ -207,38 +271,51 @@ namespace Freefall.Desktop
         private Control BuildWorkspace()
         {
             var content = new TableLayoutPanel { ColumnCount = 1, RowCount = 3, Margin = Padding.Empty, Padding = new Padding(0, 3, 0, 2), BackColor = Color.Transparent };
+            pageLayout = content;
             content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 162));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 170));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
             content.RowStyles.Add(new RowStyle(SizeType.Absolute, 216));
-            content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            homeHero = BuildHomeHero();
+            content.Controls.Add(homeHero, 0, 0);
 
-            var hero = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Color.Transparent, Margin = Padding.Empty };
-            hero.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            hero.RowStyles.Add(new RowStyle(SizeType.Absolute, 64));
-            hero.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
-            hero.RowStyles.Add(new RowStyle(SizeType.Absolute, 33));
-            var mark = new AgentMark { Anchor = AnchorStyles.None, Margin = Padding.Empty };
-            var heading = new Label { Text = "桌面操作 Agent", Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleCenter,
-                Font = new Font(Font.FontFamily, 26f, FontStyle.Bold), ForeColor = Ink, BackColor = Color.Transparent, Margin = Padding.Empty };
-            var subtitle = Caption("描述你的任务，Freefall 会观察屏幕并操作 Windows 应用。");
-            subtitle.AutoSize = false;
-            subtitle.Dock = DockStyle.Fill;
-            subtitle.TextAlign = ContentAlignment.TopCenter;
-            subtitle.Margin = Padding.Empty;
-            hero.Controls.Add(mark, 0, 0);
-            hero.Controls.Add(heading, 0, 1);
-            hero.Controls.Add(subtitle, 0, 2);
-            content.Controls.Add(hero, 0, 0);
+            var activity = new WorkspaceCard { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 10) };
+            var activityLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Color.White, Margin = Padding.Empty };
+            activityLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 39));
+            activityLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            var details = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, BackColor = Color.White };
+            details.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 62));
+            details.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
+            conversationTitle.AutoSize = false;
+            conversationTitle.AutoEllipsis = true;
+            conversationTitle.Dock = DockStyle.Fill;
+            conversationTitle.TextAlign = ContentAlignment.MiddleLeft;
+            conversationTitle.AccessibleName = "当前会话标题";
+            details.Controls.Add(conversationTitle, 0, 0);
+            status.AutoSize = false;
+            status.TextAlign = ContentAlignment.MiddleRight;
+            status.Margin = new Padding(8, 0, 0, 0);
+            details.Controls.Add(status, 1, 0);
+            timeline.AccessibleName = "会话消息";
+            timeline.SizeChanged += (sender, args) => ResizeTimeline();
+            activityLayout.Controls.Add(details, 0, 0);
+            activityLayout.Controls.Add(timeline, 0, 1);
+            activity.Controls.Add(activityLayout);
+            activityPane = activity;
+            content.Controls.Add(activity, 0, 1);
 
-            var composer = new WorkspaceCard { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 10) };
-            var composerLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = Color.White, Margin = Padding.Empty };
+            var composer = new WorkspaceCard { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 2) };
+            composerLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4, BackColor = Color.White, Margin = Padding.Empty };
             composerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 26));
             composerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 24));
             composerLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
             composerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
             var title = SectionTitle("任务指令");
-            var example = Caption("例如：打开计算器，计算 17 × 23 并核对结果。");
-            example.Margin = Padding.Empty;
+            composerExample = Caption(HomeExample);
+            composerExample.AutoEllipsis = true;
+            composerExample.AutoSize = false;
+            composerExample.Dock = DockStyle.Fill;
+            composerExample.Margin = Padding.Empty;
             task.Margin = new Padding(0, 5, 0, 8);
             task.ScrollBars = ScrollBars.Vertical;
             var taskHeader = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, BackColor = Color.White };
@@ -250,7 +327,7 @@ namespace Freefall.Desktop
             taskHeader.Controls.Add(title, 0, 0);
             taskHeader.Controls.Add(taskAuto, 1, 0);
             composerLayout.Controls.Add(taskHeader, 0, 0);
-            composerLayout.Controls.Add(example, 0, 1);
+            composerLayout.Controls.Add(composerExample, 0, 1);
             composerLayout.Controls.Add(task, 0, 2);
 
             var actions = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 5, RowCount = 1, Margin = Padding.Empty, BackColor = Color.White };
@@ -272,25 +349,8 @@ namespace Freefall.Desktop
             actions.Controls.Add(start, 4, 0);
             composerLayout.Controls.Add(actions, 0, 3);
             composer.Controls.Add(composerLayout);
-            content.Controls.Add(composer, 0, 1);
+            content.Controls.Add(composer, 0, 2);
 
-            var activity = new WorkspaceCard { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 2) };
-            var activityLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Color.White, Margin = Padding.Empty };
-            activityLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 31));
-            activityLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            var details = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty, BackColor = Color.White };
-            details.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-            details.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            details.Controls.Add(SectionTitle("执行日志"), 0, 0);
-            status.AutoSize = false;
-            status.TextAlign = ContentAlignment.MiddleRight;
-            status.Margin = new Padding(8, 0, 0, 0);
-            details.Controls.Add(status, 1, 0);
-            activityLayout.Controls.Add(details, 0, 0);
-            log.Margin = new Padding(0, 6, 0, 0);
-            activityLayout.Controls.Add(log, 0, 1);
-            activity.Controls.Add(activityLayout);
-            content.Controls.Add(activity, 0, 2);
             return content;
         }
 
@@ -298,11 +358,191 @@ namespace Freefall.Desktop
         {
             if (workArea == null || workspaceContent == null) return;
             var width = Math.Max(0, Math.Min(workArea.ClientSize.Width - 12, ScaleWidth(860)));
-            var hasLog = log.TextLength != 0;
-            var height = hasLog ? workArea.ClientSize.Height : Math.Min(workArea.ClientSize.Height, ScaleWidth(447));
-            var top = hasLog ? 0 : Math.Max(0, (workArea.ClientSize.Height - height) / 2 - ScaleWidth(10));
-            log.Visible = hasLog;
+            var height = homeMode ? Math.Min(workArea.ClientSize.Height, ScaleWidth(398)) : workArea.ClientSize.Height;
+            var top = homeMode ? Math.Max(0, (workArea.ClientSize.Height - height) / 2 - ScaleWidth(14)) : 0;
             workspaceContent.Bounds = new Rectangle((workArea.ClientSize.Width - width) / 2, top, width, height);
+        }
+
+        private Control BuildSidebar()
+        {
+            var sidebar = new WorkspaceCard { Dock = DockStyle.Fill, Margin = new Padding(0, 3, 10, 2), Padding = new Padding(13, 15, 13, 14) };
+            var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Color.White, Margin = Padding.Empty };
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
+            layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            layout.Controls.Add(SectionTitle("任务会话"), 0, 0);
+            newConversation.Dock = DockStyle.Fill;
+            newConversation.Margin = new Padding(0, 0, 0, 8);
+            layout.Controls.Add(newConversation, 0, 1);
+            conversationList.AccessibleName = "任务会话列表";
+            conversationList.ItemHeight = ScaleWidth(59);
+            conversationList.DrawItem += DrawConversation;
+            layout.Controls.Add(conversationList, 0, 2);
+            sidebar.Controls.Add(layout);
+            return sidebar;
+        }
+
+        private void DrawConversation(object sender, DrawItemEventArgs args)
+        {
+            if (args.Index < 0 || args.Index >= conversationList.Items.Count) return;
+            var conversation = (Conversation)conversationList.Items[args.Index];
+            var selected = (args.State & DrawItemState.Selected) != 0;
+            var rectangle = Rectangle.Inflate(args.Bounds, -3, -3);
+            if (rectangle.Width <= 0 || rectangle.Height <= 0) return;
+            using (var brush = new SolidBrush(selected ? Secondary : Color.White))
+            using (var shape = DesktopTheme.Rounded(rectangle, 9))
+                args.Graphics.FillPath(brush, shape);
+            var title = new Rectangle(rectangle.X + 10, rectangle.Y + 5, rectangle.Width - 20, rectangle.Height / 2);
+            TextRenderer.DrawText(args.Graphics, conversation.Title ?? "新会话", Font, title, selected ? Accent : Ink,
+                TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.VerticalCenter);
+            var detail = conversation.Turns.Count == 0 ? "待发送" : conversation.UpdatedUtc.ToLocalTime().ToString("MM-dd HH:mm")
+                + "  ·  " + conversation.Turns.Count + " 轮";
+            using (var small = new Font(Font.FontFamily, 8.5f))
+                TextRenderer.DrawText(args.Graphics, detail, small,
+                    new Rectangle(title.X, title.Bottom, title.Width, rectangle.Height - title.Height - 5), DesktopTheme.Muted,
+                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            if ((args.State & DrawItemState.Focus) != 0) args.DrawFocusRectangle();
+        }
+
+        private void SetSidebarVisible(bool visible)
+        {
+            if (visible && settingsVisible && workspaceColumns.Width < ScaleWidth(1080)) SetSettingsVisible(false);
+            sidebarVisible = visible;
+            ApplyPage();
+        }
+
+        private void ApplyPage()
+        {
+            workspaceColumns.SuspendLayout();
+            pageLayout.SuspendLayout();
+            try
+            {
+                if (!homeMode && settingsVisible && workspaceColumns.Width < ScaleWidth(1080)) sidebarVisible = false;
+                sidebarPane.Visible = !homeMode && sidebarVisible;
+                workspaceColumns.ColumnStyles[0].Width = sidebarPane.Visible ? ScaleWidth(232) : 0;
+                sidebarToggle.Text = homeMode || !sidebarVisible ? "任务列表" : "收起列表";
+                homeHero.Visible = homeMode;
+                activityPane.Visible = !homeMode;
+                composerExample.Visible = homeMode;
+                pageLayout.RowStyles[0].Height = homeMode ? ScaleWidth(170) : 0;
+                pageLayout.RowStyles[1].SizeType = homeMode ? SizeType.Absolute : SizeType.Percent;
+                pageLayout.RowStyles[1].Height = homeMode ? 0 : 100;
+                pageLayout.RowStyles[2].Height = ScaleWidth(homeMode ? 216 : 180);
+                composerLayout.RowStyles[1].Height = homeMode ? ScaleWidth(24) : 0;
+            }
+            finally { pageLayout.ResumeLayout(true); workspaceColumns.ResumeLayout(true); }
+            ReflowWorkspace();
+        }
+
+        private void UpdateConversationList()
+        {
+            updatingConversationList = true;
+            conversationList.BeginUpdate();
+            try
+            {
+                conversationList.Items.Clear();
+                foreach (var conversation in conversations.OrderByDescending(c => c.UpdatedUtc))
+                    conversationList.Items.Add(conversation);
+                conversationList.SelectedItem = selectedConversation;
+            }
+            finally { conversationList.EndUpdate(); updatingConversationList = false; }
+        }
+
+        private void NewConversation()
+        {
+            if (process != null || checking) return;
+            ShowHome();
+            task.Focus();
+        }
+
+        private void ShowHome()
+        {
+            if (selectedConversation != null && !homeMode) selectedConversation.Draft = task.Text;
+            homeMode = true;
+            selectedConversation = Conversation.Create();
+            task.Clear();
+            SetStatus("就绪");
+            ApplyPage();
+            UpdateConversationList();
+            RenderConversation();
+            UpdateControls();
+        }
+
+        private void SelectConversation(Conversation conversation)
+        {
+            if (process != null) return;
+            if (selectedConversation != null) selectedConversation.Draft = task.Text;
+            homeMode = false;
+            selectedConversation = conversation;
+            task.Text = conversation.Draft;
+            conversationTitle.Text = conversation.Title;
+            SetStatus(conversation.Turns.Count == 0 ? "就绪" : ConversationTurnView.StatusText(conversation.Turns.Last().State));
+            ApplyPage();
+            UpdateConversationList();
+            RenderConversation();
+            UpdateControls();
+        }
+
+        private void RenderConversation()
+        {
+            timeline.SuspendLayout();
+            try
+            {
+                foreach (Control child in timeline.Controls.Cast<Control>().ToArray()) child.Dispose();
+                timeline.Controls.Clear();
+                activeView = null;
+                foreach (var turn in selectedConversation.Turns)
+                {
+                    var view = new ConversationTurnView(turn);
+                    timeline.Controls.Add(view);
+                    if (turn == activeTurn) activeView = view;
+                }
+                ResizeTimeline();
+            }
+            finally { timeline.ResumeLayout(true); }
+            ScrollConversationToEnd();
+        }
+
+        private Control BuildHomeHero()
+        {
+            var hero = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3, BackColor = Color.Transparent, Margin = Padding.Empty };
+            hero.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            hero.RowStyles.Add(new RowStyle(SizeType.Absolute, 66));
+            hero.RowStyles.Add(new RowStyle(SizeType.Absolute, 56));
+            hero.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            hero.Controls.Add(new AgentMark { Anchor = AnchorStyles.None, Margin = Padding.Empty }, 0, 0);
+            hero.Controls.Add(new Label { Text = "桌面操作 Agent", Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleCenter, Font = new Font(Font.FontFamily, 26f, FontStyle.Bold), ForeColor = Ink,
+                BackColor = Color.Transparent }, 0, 1);
+            hero.Controls.Add(new Label { Text = "描述你的任务，Freefall 会观察屏幕并操作 Windows 应用。",
+                Dock = DockStyle.Fill, TextAlign = ContentAlignment.TopCenter, ForeColor = DesktopTheme.Muted,
+                BackColor = Color.Transparent }, 0, 2);
+            return hero;
+        }
+
+        private void ResizeTimeline()
+        {
+            var width = Math.Max(180, timeline.ClientSize.Width - timeline.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 6);
+            foreach (var view in timeline.Controls.OfType<ConversationTurnView>()) view.SetWidth(width);
+        }
+
+        private void ScrollConversationToEnd()
+        {
+            if (timeline.Controls.Count != 0) timeline.ScrollControlIntoView(timeline.Controls[timeline.Controls.Count - 1]);
+        }
+
+        private void SaveConversation()
+        {
+            if (selectedConversation == null) return;
+            try { conversationStore.Save(selectedConversation); historySaveFailed = false; }
+            catch (Exception)
+            {
+                if (historySaveFailed) return;
+                historySaveFailed = true;
+                if (activeTurn != null) activeTurn.AddLog("本地会话保存失败，本轮内容可能无法在重启后恢复。");
+                if (activeView != null) activeView.RefreshTurn();
+                SetStatus("本地会话保存失败");
+            }
         }
 
         private Control BuildSettingsPane()
@@ -343,10 +583,11 @@ namespace Freefall.Desktop
 
         private void SetSettingsVisible(bool visible)
         {
+            if (!homeMode && visible && sidebarVisible && workspaceColumns.Width < ScaleWidth(1080)) SetSidebarVisible(false);
             settingsVisible = visible;
             workspaceColumns.SuspendLayout();
             settingsPane.Visible = visible;
-            workspaceColumns.ColumnStyles[1].Width = visible ? ScaleWidth(345) : 0;
+            workspaceColumns.ColumnStyles[2].Width = visible ? ScaleWidth(345) : 0;
             workspaceColumns.ResumeLayout();
             settingsToggle.Text = visible ? "收起设置" : "模型设置";
         }
@@ -440,7 +681,7 @@ namespace Freefall.Desktop
 
         private void StartTask()
         {
-            if (process != null) return;
+            if (process != null || checking || selectedConversation == null) return;
             if (string.IsNullOrWhiteSpace(task.Text)) { SetStatus("请输入任务指令。"); task.Focus(); return; }
             if (!File.Exists(executable)) { SetStatus("未找到同目录的 freefall-windows.exe。"); return; }
             var vendor = (Provider)provider.SelectedItem;
@@ -448,14 +689,29 @@ namespace Freefall.Desktop
             if (!vendor.TrySpec(model.Text, out overrideId)) { SetStatus("请填写所选模型服务的模型 ID。"); model.Focus(); return; }
 
             var drive = mode.SelectedIndex == 1;
-            var request = DesktopProtocol.Encode("task", "text", task.Text);
+            var prompt = task.Text.Trim();
+            var request = DesktopProtocol.EncodeTask(prompt, selectedConversation.Context());
             var key = apiKey.Text;
             secrets.Clear();
             if (key.Length != 0) secrets.Add(key);
             RememberInheritedSecrets();
             paused = pauseRequested = taskRunning = stopping = false;
+            indicatorUnavailable = false;
             terminalState = lastError = null;
-            log.Clear();
+            historySaveFailed = false;
+            if (homeMode)
+            {
+                conversations.Add(selectedConversation);
+                homeMode = false;
+                ApplyPage();
+            }
+            activeTurn = selectedConversation.Begin(DesktopProtocol.Redact(prompt, secrets));
+            selectedConversation.Draft = string.Empty;
+            task.Clear();
+            conversationTitle.Text = selectedConversation.Title;
+            UpdateConversationList();
+            RenderConversation();
+            SaveConversation();
             SaveCredential(vendor, key);
             SetStatus("正在启动本地执行器……");
 
@@ -476,6 +732,10 @@ namespace Freefall.Desktop
                 WindowState = FormWindowState.Normal;
                 SetStatus("无法启动桌面执行器。");
                 WriteLog(error.Message);
+                activeTurn.State = "failed";
+                RefreshActiveTurn();
+                activeTurn = null;
+                activeView = null;
             }
             UpdateControls();
         }
@@ -506,7 +766,9 @@ namespace Freefall.Desktop
                     if (pending != null && pending.Id == message.Get("id")) pending.Withdraw();
                     break;
                 case "log": WriteLog(body); break;
-                case "reply": WriteLog("模型回复  " + body); break;
+                case "reply":
+                    if (activeTurn != null) { activeTurn.AddReply(body); RefreshActiveTurn(); }
+                    break;
                 case "error": lastError = body; WriteLog("发生错误  " + body); break;
             }
         }
@@ -558,11 +820,16 @@ namespace Freefall.Desktop
             var askingProcess = process;
             var dialog = new PromptDialog(id, title, body, message.Countdown, highRisk);
             pending = dialog;
+            UpdateTakeoverIndicator();
             dialog.StopRequested += StopTask;
             dialog.FormClosed += (sender, args) =>
             {
                 pending = null;
-                if (dialog.Withdrawn || stopping || process != askingProcess) return;
+                if (dialog.Withdrawn || stopping || process != askingProcess)
+                {
+                    UpdateTakeoverIndicator();
+                    return;
+                }
                 // 必须先让审批窗口退出并让系统恢复前台，再把用户选择发送给执行器。
                 Post(() =>
                 {
@@ -578,6 +845,7 @@ namespace Freefall.Desktop
                         approved = false;
                     }
                     process.Send(DesktopProtocol.Encode("answer", "id", id, approved));
+                    UpdateTakeoverIndicator();
                 });
             };
             dialog.Show();
@@ -615,18 +883,30 @@ namespace Freefall.Desktop
             process = null;
             paused = pauseRequested = taskRunning = stopping = false;
             if (pending != null) pending.Withdraw();
-            if (terminalState == "needs_input" && code == 0) SetStatus("等待补充信息");
-            else if (terminalState == "done" && code == 0) SetStatus("任务会话结束");
-            else if (terminalState == "stopped" || wasStopping && code == 0) SetStatus("已停止");
+            string outcome;
+            if (terminalState == "needs_input" && code == 0) { outcome = "needs_input"; SetStatus("等待补充信息"); }
+            else if (terminalState == "done" && code == 0) { outcome = "done"; SetStatus("任务会话结束"); }
+            else if (terminalState == "stopped" || wasStopping && code == 0) { outcome = "stopped"; SetStatus("已停止"); }
             else
             {
+                outcome = "failed";
                 SetStatus("任务执行失败");
                 if (lastError == null) WriteLog("执行器已退出，代码 " + code + "。");
+            }
+            if (activeTurn != null)
+            {
+                activeTurn.State = outcome;
+                selectedConversation.UpdatedUtc = DateTime.UtcNow;
+                RefreshActiveTurn();
+                UpdateConversationList();
+                activeTurn = null;
+                activeView = null;
             }
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             UpdateControls();
             secrets.Clear();
             if (closing) Close();
+            else task.Focus();
         }
 
         private void OnClosing(object sender, FormClosingEventArgs args)
@@ -651,6 +931,10 @@ namespace Freefall.Desktop
             check.Visible = vendor != null && vendor.Id == "openai";
             check.Enabled = idle;
             task.Enabled = target.Enabled = provider.Enabled = mode.Enabled = start.Enabled = idle;
+            conversationList.Enabled = newConversation.Enabled = idle;
+            logo.Enabled = idle;
+            sidebarToggle.Enabled = !homeMode || conversations.Count != 0;
+            start.Text = homeMode ? "开始任务" : "发送";
             taskAuto.Enabled = idle && mode.SelectedIndex == 1;
             taskMinutes.Enabled = idle;
             model.Enabled = idle && vendor != null && vendor.Id != null;
@@ -661,6 +945,22 @@ namespace Freefall.Desktop
             stop.Enabled = process != null && !stopping;
             pause.Enabled = stop.Enabled && !pauseRequested;
             pause.Text = paused ? "继续" : "暂停";
+            UpdateTakeoverIndicator();
+        }
+
+        private void UpdateTakeoverIndicator()
+        {
+            if (process == null || mode.SelectedIndex != 1 || !taskRunning || paused || pauseRequested || stopping ||
+                pending != null || WindowState != FormWindowState.Minimized)
+            {
+                takeoverIndicator.Hide();
+                return;
+            }
+            if (!indicatorUnavailable && !takeoverIndicator.Show())
+            {
+                indicatorUnavailable = true;
+                WriteLog("Windows 无法显示接管提示，仍可连按两次 Esc 停止任务。");
+            }
         }
 
         private void SetStatus(string value)
@@ -669,6 +969,12 @@ namespace Freefall.Desktop
             status.ForeColor = value.Contains("失败") || value.Contains("无法") || value.Contains("拒绝")
                 ? Danger : value == "执行中" || value.Contains("通过") || value == "任务会话结束"
                     ? Accent : DesktopTheme.Muted;
+            if (homeMode && composerExample != null)
+            {
+                var showStatus = value != "就绪" && !value.StartsWith("已恢复当前 Windows 用户", StringComparison.Ordinal);
+                composerExample.Text = showStatus ? value : HomeExample;
+                composerExample.ForeColor = showStatus ? status.ForeColor : DesktopTheme.Muted;
+            }
         }
 
         private void RestoreCredential(bool initial)
@@ -689,7 +995,8 @@ namespace Freefall.Desktop
                         endpoint.Text = saved.Endpoint;
                         apiKey.Text = saved.Key;
                         rememberKey.Checked = true;
-                        SetStatus("已恢复当前 Windows 用户的加密密钥缓存。");
+                        if (!initial || selectedConversation == null || selectedConversation.Turns.Count == 0)
+                            SetStatus("已恢复当前 Windows 用户的加密密钥缓存。");
                     }
                     finally { restoringCredential = false; }
                     return;
@@ -739,7 +1046,17 @@ namespace Freefall.Desktop
         private void WriteLog(string detail)
         {
             if (string.IsNullOrEmpty(detail)) return;
-            log.AppendText(DateTime.Now.ToString("HH:mm:ss") + "  " + DesktopProtocol.Redact(detail, secrets) + Environment.NewLine);
+            var safe = DesktopProtocol.Redact(detail, secrets);
+            if (activeTurn == null) return;
+            activeTurn.AddLog(safe);
+            RefreshActiveTurn();
+        }
+
+        private void RefreshActiveTurn()
+        {
+            if (activeView != null) activeView.RefreshTurn();
+            ScrollConversationToEnd();
+            SaveConversation();
         }
 
         private void Post(Action action)

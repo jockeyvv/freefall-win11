@@ -23,12 +23,45 @@ use crate::winlist::RawWindow;
 use crate::{CLIENT_NAME, brain, win};
 
 const POLL: Duration = Duration::from_millis(50);
+const WINDOW_CAPTURE_RETRY: Duration = Duration::from_secs(5);
+
+fn temporary_window_capture_error(error: &str) -> bool {
+    // A window enumerated for private capture can disappear or be recreated
+    // before Windows.Graphics.Capture creates its item (E_INVALIDARG).
+    error.starts_with("capture: window item:") && error.contains("0x80070057")
+}
+
+fn action_label(line: &str) -> &'static str {
+    // The verb describes the action without retaining typed text or URLs in
+    // the conversation's execution log.
+    match line.split_whitespace().next().unwrap_or("") {
+        "open" => "打开应用或页面",
+        "click" | "double" | "el_press" => "点击界面",
+        "move" => "移动指针",
+        "drag" => "拖动",
+        "scroll" => "滚动页面",
+        "type" | "el_set" => "输入内容",
+        "press" | "hold" | "release" => "键盘或鼠标操作",
+        "el_focus" => "定位输入控件",
+        "inspect" | "point" => "观察画面",
+        "wait" => "等待界面响应",
+        "done" | "say" | "note" => "整理任务反馈",
+        _ => "处理任务",
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ControlMessage {
-    Task { text: String },
-    Answer { id: String, approved: bool },
+    Task {
+        text: String,
+        #[serde(default)]
+        context: String,
+    },
+    Answer {
+        id: String,
+        approved: bool,
+    },
     Pause,
     Resume,
     Stop,
@@ -171,11 +204,14 @@ fn run(
     controls: &Controls,
     rx: &Receiver<ControlMessage>,
 ) -> Result<End, String> {
-    let text = match rx.recv() {
-        Ok(ControlMessage::Task { text }) if !text.trim().is_empty() => text,
+    let (text, context) = match rx.recv() {
+        Ok(ControlMessage::Task { text, context }) if !text.trim().is_empty() => (text, context),
         Ok(ControlMessage::Stop) | Err(_) => return Ok(End::Stopped),
         _ => return Err("缺少本次任务指令".into()),
     };
+    if context.chars().count() > 2000 {
+        return Err("会话上下文超过允许长度".into());
+    }
     status("start", "正在准备 Windows 会话")?;
     if !args.mode.posts_nothing()
         && !args.task_auto
@@ -194,7 +230,7 @@ fn run(
     // 守卫必须覆盖整个会话。离开作用域时关闭该任务启动的 Brain。
     let mut started = ensured.started;
     args.brain = ensured.url;
-    let result = run_session(&args, &text, ensured.owner_token, controls, rx);
+    let result = run_session(&args, &text, &context, ensured.owner_token, controls, rx);
     result.map_err(|e| {
         started
             .as_mut()
@@ -206,6 +242,7 @@ fn run(
 fn run_session(
     args: &Args,
     text: &str,
+    context: &str,
     owner_token: Option<String>,
     controls: &Controls,
     rx: &Receiver<ControlMessage>,
@@ -251,17 +288,24 @@ fn run_session(
     } else {
         ""
     };
+    let instruction_scope = if context.is_empty() {
+        "任务指令"
+    } else {
+        "任务指令及本会话最近的消息和回复"
+    };
     let (consent_scope, message) = if args.task_auto {
         (
             "task_auto",
             format!(
-                "允许 Freefall 在本次任务中全自动操作鼠标和键盘，并将{scope}和任务指令发送给 {recipients} 吗？\n本次任务的风险确认合并授权，包括关闭窗口、发送与删除等可确认操作。系统禁止的操作仍会拒绝。可连按两次 Esc 或点击紧急停止。\n{endpoints}{identity}"
+                "允许 Freefall 在本次任务中全自动操作鼠标和键盘，并将{scope}和{instruction_scope}发送给 {recipients} 吗？\n本次任务的风险确认合并授权，包括关闭窗口、发送与删除等可确认操作。系统禁止的操作仍会拒绝。可连按两次 Esc 或点击紧急停止。\n{endpoints}{identity}"
             ),
         )
     } else {
         (
             "screen",
-            format!("允许将{scope}和任务指令发送给 {recipients} 吗？授权仅用于本次任务。\n{endpoints}{identity}"),
+            format!(
+                "允许将{scope}和{instruction_scope}发送给 {recipients} 吗？授权仅用于本次任务。\n{endpoints}{identity}"
+            ),
         )
     };
     if !consent(consent_scope, &message, controls, rx, || {
@@ -286,6 +330,9 @@ fn run_session(
     }
     if controls.stopped() || client.poll_user()? == Decision::KillAll {
         return Ok(End::Stopped);
+    }
+    if !context.is_empty() {
+        client.send_memory(context)?;
     }
     client.send_text(text)?;
     status(
@@ -324,6 +371,7 @@ struct DesktopFrames {
     panel_pid: Option<u32>,
     windows: Rc<RefCell<HashMap<u32, FrameDestination>>>,
     layouts: HashMap<u32, Vec<RawWindow>>,
+    capture_retry: Option<(Instant, String)>,
 }
 
 impl DesktopFrames {
@@ -336,6 +384,7 @@ impl DesktopFrames {
             panel_pid,
             windows: Rc::new(RefCell::new(HashMap::new())),
             layouts: HashMap::new(),
+            capture_retry: None,
         }
     }
 
@@ -359,14 +408,44 @@ impl DesktopFrames {
         } else {
             raw_windows()
         };
-        let sent = client.capture_once_with(|| {
+        let captured = client.capture_once_with(|| {
             // 只发送抓取期间前台和用户输入计数均保持一致的 Drive 画面。
             // 网络发送期间若再有变化，派发时比较这份已核验的快照即可。
             !controls.inhibit.load(Ordering::Acquire)
                 && session_unlocked()
                 && !foreground_identity().is_some_and(|window| Some(window.pid) == self.panel_pid)
                 && (self.mode != Mode::Drive || FrameDestination::current() == before)
-        })?;
+        });
+        let sent = match captured {
+            Ok(sent) => sent,
+            Err(error) if temporary_window_capture_error(&error) => {
+                // Never let a command use the old private screenshot while
+                // a window is changing. The next capture re-enumerates every
+                // bound window, with privacy and ownership checks intact.
+                self.windows.borrow_mut().clear();
+                self.layouts.clear();
+                if self.capture_retry.is_none() {
+                    self.capture_retry = Some((Instant::now(), error.clone()));
+                    emit(json!({"type":"log", "message":"目标窗口短暂无法抓取，正在重新观察画面"}))?;
+                }
+                if self
+                    .capture_retry
+                    .as_ref()
+                    .is_some_and(|(since, _)| since.elapsed() < WINDOW_CAPTURE_RETRY)
+                {
+                    return Ok(false);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
+        if sent {
+            self.capture_retry = None;
+        } else if let Some((since, error)) = &self.capture_retry
+            && since.elapsed() >= WINDOW_CAPTURE_RETRY
+        {
+            return Err(error.clone());
+        }
         let mut windows = self.windows.borrow_mut();
         windows.retain(|id, _| client.retains_frame(*id));
         self.layouts.retain(|id, _| client.retains_frame(*id));
@@ -555,6 +634,7 @@ fn task_loop<T: Transport>(
     let mut pending: Option<Pending> = None;
     let mut paused = false;
     let mut task_id = None;
+    let mut command_labels = HashMap::new();
     while start.elapsed() < budget {
         let decision = client.poll_user()?;
         if controls.stopped() || client.stopped() || decision == Decision::Interrupt {
@@ -575,6 +655,7 @@ fn task_loop<T: Transport>(
             }
             match event {
                 ControlMessage::Pause if !paused => {
+                    frames.capture_retry = None;
                     paused = true;
                     client.set_paused(true);
                     client.notify_frame_hold(true, cursor()?)?;
@@ -595,8 +676,18 @@ fn task_loop<T: Transport>(
                     paused = false;
                     client.set_paused(false);
                     client.notify_frame_hold(false, cursor()?)?;
-                    if !frames.capture(client, controls)? {
-                        return Err("恢复时无法取得新的授权画面".into());
+                    let deadline = Instant::now() + WINDOW_CAPTURE_RETRY;
+                    loop {
+                        if controls.stopped() || client.poll_user()? == Decision::KillAll {
+                            return Ok(End::Stopped);
+                        }
+                        if frames.capture(client, controls)? {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            return Err("恢复时无法取得新的授权画面".into());
+                        }
+                        std::thread::sleep(POLL);
                     }
                     client.discard_waiting_commands()?;
                     last_frame = Instant::now();
@@ -616,6 +707,11 @@ fn task_loop<T: Transport>(
             }
         }
         match client.pump(POLL)? {
+            Some(BrainEvent::Commands(batch)) => {
+                for command in batch.cmds {
+                    command_labels.insert(command.cmd_id, action_label(&command.line));
+                }
+            }
             Some(BrainEvent::SafetyStarted(event)) => preview = Some(event),
             Some(BrainEvent::SafetyFinished(event)) if event.withdrawn => {
                 confirmations.borrow_mut().insert(event.cmd_id, None);
@@ -667,7 +763,7 @@ fn task_loop<T: Transport>(
             Some(BrainEvent::TaskUpdated(task)) => {
                 let id = task_id.get_or_insert(task.task_id.clone());
                 if task.task_id == *id && !client.stopped() {
-                    if task.state == "done" && task.outcome.as_deref() != Some("needs_input") {
+                    if task.state == "done" {
                         if let Some(summary) = task.notes.last() {
                             emit(json!({"type":"reply", "message":summary}))?;
                         }
@@ -683,6 +779,7 @@ fn task_loop<T: Transport>(
             _ => {}
         }
         for (index, result) in client.results.drain(..).enumerate() {
+            let action = command_labels.remove(&result.cmd_id).unwrap_or("处理任务");
             let id = if result
                 .cmd_id
                 .bytes()
@@ -715,7 +812,7 @@ fn task_loop<T: Transport>(
                 (true, Some("noop")) => "已处理反馈",
                 (true, _) => "系统已接收操作",
             };
-            emit(json!({"type":"log", "message":format!("{id} · {state}")}))?;
+            emit(json!({"type":"log", "message":format!("{action} · {state} ({id})")}))?;
         }
         // 确认界面会覆盖工作窗口，等待期间不把它当作新的任务画面。
         if !paused && pending.is_none() && last_frame.elapsed() >= Duration::from_secs(1) {
@@ -724,4 +821,30 @@ fn task_loop<T: Transport>(
         }
     }
     Err("等待任务结束超时".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_transient_invalid_window_items_are_retried() {
+        assert!(temporary_window_capture_error(
+            "capture: window item: Could not capture the given window. (0x80070057) (class Chrome_WidgetWin_1)"
+        ));
+        assert!(!temporary_window_capture_error("capture: a window changed owner"));
+        assert!(!temporary_window_capture_error(
+            "capture: window item: Access denied. (0x80070005)"
+        ));
+        assert!(!temporary_window_capture_error(
+            "capture: monitor item: Invalid argument. (0x80070057)"
+        ));
+    }
+
+    #[test]
+    fn labels_do_not_include_private_command_arguments() {
+        assert_eq!(action_label("type \"private content\""), "输入内容");
+        assert_eq!(action_label("open \"https://example.invalid\""), "打开应用或页面");
+        assert_eq!(action_label("el_press #1"), "点击界面");
+    }
 }

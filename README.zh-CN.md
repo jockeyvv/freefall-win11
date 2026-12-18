@@ -4,7 +4,7 @@
 
 [English](README.md) · [使用与构建说明](docs/windows-11-usage.zh-CN.md) · [版本与验证记录](docs/windows-11-validation.zh-CN.md) · [MIT 许可证](LICENSE)
 
-当前 Windows 版本为 **0.3.9**。
+当前 Windows 版本为 **0.3.11**。
 
 用自然语言描述任务，Agent 通过视觉模型观察 Windows 桌面，并使用鼠标、键盘与系统接口自动操作应用，核对任务结果。
 
@@ -15,6 +15,7 @@
 - 支持 OpenAI、Anthropic、Gemini、OpenRouter 及本机兼容视觉模型服务。
 - 通过 Windows DPAPI 加密保存当前用户的 API 密钥。
 - 支持限定应用观察范围、预演、执行日志、暂停恢复和双 Esc 紧急停止。
+- 支持本地加密的多会话历史和连续对话，实际操作时显示桌面提示。
 
 ## 快速开始
 

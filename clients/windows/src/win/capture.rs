@@ -329,7 +329,12 @@ impl WinCapture {
         if !self.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(err("window item"))?;
+                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(|error| {
+                    format!(
+                        "capture: window item: {error} (class {})",
+                        probe::class_name(probe::hwnd(hwnd))
+                    )
+                })?;
             self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;

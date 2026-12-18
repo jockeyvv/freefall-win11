@@ -82,9 +82,11 @@ namespace Freefall.Desktop
                         e.Graphics.DrawPath(outline, shape);
                 }
             }
-            TextRenderer.DrawText(e.Graphics, Text, Font, ClientRectangle,
+            var leftAligned = TextAlign == ContentAlignment.MiddleLeft;
+            var textBounds = leftAligned ? Rectangle.Inflate(ClientRectangle, -10, 0) : ClientRectangle;
+            TextRenderer.DrawText(e.Graphics, Text, Font, textBounds,
                 Enabled ? ForeColor : Color.FromArgb(122, 139, 165),
-                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter |
+                (leftAligned ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter) | TextFormatFlags.VerticalCenter |
                 TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
         }
 

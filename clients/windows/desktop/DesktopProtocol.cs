@@ -56,6 +56,13 @@ namespace Freefall.Desktop
             return new JavaScriptSerializer().Serialize(fields);
         }
 
+        internal static string EncodeTask(string text, string context)
+        {
+            var fields = new Dictionary<string, object> { { "type", "task" }, { "text", text } };
+            if (!string.IsNullOrWhiteSpace(context)) fields.Add("context", context);
+            return new JavaScriptSerializer().Serialize(fields);
+        }
+
         // Windows 传递的是完整命令行。按参数解析规则转义，密钥与正文则始终走独立通道。
         internal static string QuoteArgument(string value)
         {

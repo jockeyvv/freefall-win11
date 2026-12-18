@@ -28,6 +28,30 @@ public static class TestWindows {
   [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
   [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
   [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string title);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+  [DllImport("user32.dll")] private static extern bool GetWindowDisplayAffinity(IntPtr hwnd, out uint affinity);
+  [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+  public static IntPtr FindIndicator(string title) { return FindWindow(null, title); }
+
+  public static bool SafeIndicator(IntPtr hwnd, int owner) {
+    uint pid, affinity;
+    GetWindowThreadProcessId(hwnd, out pid);
+    const int required = 0x08000000 | 0x00080000 | 0x00000080 | 0x00000020 | 0x00000008;
+    return pid == owner && IsWindowVisible(hwnd) && (GetWindowLongW(hwnd, -20) & required) == required &&
+      GetWindowDisplayAffinity(hwnd, out affinity) && affinity == 0x11;
+  }
+  public static bool PointerPassesThrough(IntPtr target, IntPtr marker) {
+    Rect rect;
+    if (!GetWindowRect(target, out rect)) return false;
+    var p = new Point { X = (rect.Left + rect.Right) / 2, Y = (rect.Top + rect.Bottom) / 2 };
+    if (!SetCursorPos(p.X, p.Y)) return false;
+    System.Threading.Thread.Sleep(100);
+    Rect markerRect;
+    return GetWindowRect(marker, out markerRect) && markerRect.Left == p.X - 24 && markerRect.Top == p.Y - 24 &&
+      GetAncestor(WindowFromPoint(p), 2) == target && GetAncestor(WindowFromPoint(new Point { X = p.X + 9, Y = p.Y }), 2) == target;
+  }
 
   public static void Activate(IntPtr hwnd) {
     SetForegroundWindow(hwnd);
@@ -91,7 +115,9 @@ function Confirm-Window([string]$Title, [string]$Choice) {
 
 # 冒烟仅操作构建出的面板和用于检查前台恢复的窗口夹具。
 $previous = $env:FREEFALL_DESKTOP_SMOKE
+$previousConversations = $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS
 $env:FREEFALL_DESKTOP_SMOKE = '1'
+$env:FREEFALL_DESKTOP_TEST_CONVERSATIONS = Join-Path $folder ('conversations-' + [Guid]::NewGuid().ToString('N'))
 $target = $app = $null
 try {
     $target = Start-Process -FilePath $fixture -ArgumentList '--test-window' -WindowStyle Normal -PassThru
@@ -101,6 +127,7 @@ try {
     $app = Start-Process -FilePath $desktop -WindowStyle Normal -PassThru
     $panelHandle = Wait-For '桌面客户端窗口' { $app.Refresh(); if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $app.MainWindowHandle } }
     $panel = [Windows.Automation.AutomationElement]::FromHandle($panelHandle)
+    $null = Wait-For '启动时保留欢迎首页' { Find-Uia $panel '桌面操作 Agent' }
     $task = Wait-For '任务指令输入框' {
         $children = $panel.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
         $edits = @($children | Where-Object { $_.Current.ClassName -like '*.EDIT.*' -or $_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit })
@@ -121,20 +148,59 @@ try {
     Invoke-Button $panel '开始任务'
     Confirm-Window '授权本次全自动任务' '允许'
     $null = Wait-For '屏幕授权关闭后恢复工作窗口' { [TestWindows]::GetForegroundWindow() -eq $targetHandle }
+    $edge = Wait-For '接管边缘及提示显示' { $h = [TestWindows]::FindIndicator('Freefall Agent 正在操作电脑'); if ([TestWindows]::SafeIndicator($h, $app.Id)) { $h } }
+    $marker = Wait-For '接管光标显示' { $h = [TestWindows]::FindIndicator('Freefall Agent 光标'); if ([TestWindows]::SafeIndicator($h, $app.Id)) { $h } }
+    if ([TestWindows]::GetForegroundWindow() -ne $targetHandle -or ![TestWindows]::PointerPassesThrough($targetHandle, $marker)) { throw '接管提示遮挡目标或改变前台焦点。' }
     $null = [TestWindows]::ShowWindow($panelHandle, 9)
     [TestWindows]::Activate($panelHandle)
     $null = Wait-For '恢复面板后自动暂停' { Find-Uia $panel '继续' }
+    $null = Wait-For '暂停后接管提示消失' { ![TestWindows]::IsWindowVisible($edge) -and ![TestWindows]::IsWindowVisible($marker) }
     Invoke-Button $panel '继续'
     # 继续会最小化面板，恢复后再从面板触发急停。
     $null = Wait-For '继续后面板已最小化' { [TestWindows]::IsIconic($panelHandle) }
+    $edge = Wait-For '继续后接管提示恢复' { $h = [TestWindows]::FindIndicator('Freefall Agent 正在操作电脑'); if ([TestWindows]::SafeIndicator($h, $app.Id)) { $h } }
     $null = [TestWindows]::ShowWindow($panelHandle, 9)
     [TestWindows]::Activate($panelHandle)
     $panel = [Windows.Automation.AutomationElement]::FromHandle($panelHandle)
     Invoke-Button $panel '紧急停止'
     $null = Wait-For '安全停止状态' { Find-Uia $panel '已停止' }
+    $null = Wait-For '停止后所有接管提示消失' { ![TestWindows]::IsWindowVisible($edge) -and [TestWindows]::FindIndicator('Freefall Agent 光标') -eq [IntPtr]::Zero }
+    Write-Output '通过：接管提示和光标不抢焦点、鼠标可穿透、从屏幕捕获排除，暂停/继续/停止时正确清理。'
     Write-Output '通过：真实图形客户端处理合并授权、恢复工作窗口、自动暂停、继续和紧急停止。任务子进程使用测试协议夹具。'
+
+    # 新建会话执行第一轮，再在原会话发送后续任务。
+    Invoke-Button $panel '＋ 新会话'
+    $null = Wait-For '新建会话返回首页' { Find-Uia $panel '桌面操作 Agent' }
+    $null = [TestWindows]::SendMessage([IntPtr]$task.Current.NativeWindowHandle, 0x000C, [IntPtr]::Zero, '会话测试第一轮')
+    Invoke-Button $panel '开始任务'
+    Confirm-Window '授权本次全自动任务' '允许'
+    $null = Wait-For '第一轮完成' { Find-Uia $panel '任务会话结束' }
+    $null = [TestWindows]::SendMessage([IntPtr]$task.Current.NativeWindowHandle, 0x000C, [IntPtr]::Zero, '继续上一轮')
+    Invoke-Button $panel '发送'
+    Confirm-Window '授权本次全自动任务' '允许'
+    $null = Wait-For '第二轮完成' { Find-Uia $panel '任务会话结束' }
+    $null = Wait-For '正常完成后接管提示消失' { [TestWindows]::FindIndicator('Freefall Agent 正在操作电脑') -eq [IntPtr]::Zero -and [TestWindows]::FindIndicator('Freefall Agent 光标') -eq [IntPtr]::Zero }
+    Invoke-Button $panel '收起列表'
+    $null = Wait-For '会话列表已收起' { Find-Uia $panel '任务列表' }
+    Invoke-Button $panel '任务列表'
+    $null = Wait-For '会话列表已展开' { Find-Uia $panel '收起列表' }
+    $logo = Wait-For 'Freefall Logo' {
+        $named = Find-Uia $panel 'Freefall 返回首页'
+        if ($named) { $named } else {
+            $panel.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+                Where-Object { $_.Current.Name -eq 'Freefall' -and ($_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -or $_.Current.ClassName -like '*.BUTTON.*') } |
+                Select-Object -First 1
+        }
+    }
+    if (![TestWindows]::PostMessage([IntPtr]$logo.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)) { throw 'Logo 不可达' }
+    $null = Wait-For 'Logo 返回首页' { Find-Uia $panel '桌面操作 Agent' }
+    Invoke-Button $panel '任务列表'
+    $null = Wait-For '从首页打开历史会话' { Find-Uia $panel '发送' }
+    & $fixture '--verify-conversations' $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS
+    if ($LASTEXITCODE -ne 0) { throw '会话保存验收失败。' }
 } finally {
     $env:FREEFALL_DESKTOP_SMOKE = $previous
+    $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS = $previousConversations
     foreach ($process in @($app, $target)) {
         if ($process -and !$process.HasExited) { $null = $process.CloseMainWindow(); $null = $process.WaitForExit(5000) }
     }

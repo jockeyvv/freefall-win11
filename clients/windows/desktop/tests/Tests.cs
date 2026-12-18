@@ -24,6 +24,7 @@ namespace Freefall.Desktop
             if (args.Length != 0)
             {
                 if (args[0] == "--test-window") Application.Run(new Form { Text = "Freefall 工作窗口验收夹具" });
+                else if (args[0] == "--verify-conversations") VerifySmokeConversations(args[1]);
                 else if (Environment.GetEnvironmentVariable("FREEFALL_DESKTOP_SMOKE") == "1") RunSmokeFixture(args);
                 else RunFixture(args);
                 return;
@@ -34,6 +35,7 @@ namespace Freefall.Desktop
             Check(decoded.Type == "task" && decoded.Get("text") == ChineseTask, "中文任务经过 JSON 往返后内容一致");
 
             VerifyCredentialCache();
+            VerifyConversations();
 
             var confirm = DesktopProtocol.Decode("{\"type\":\"confirm\",\"id\":\"cmd-7\",\"message\":\"发送？\",\"countdown_s\":2.5}");
             Check(confirm.Get("id") == "cmd-7" && confirm.Countdown == 2.5, "审批请求保留关联编号与小数秒期限");
@@ -93,6 +95,51 @@ namespace Freefall.Desktop
                 cache.Clear();
                 if (Directory.Exists(directory)) Directory.Delete(directory);
             }
+        }
+
+        private static void VerifyConversations()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "freefall-conversation-test-" + Guid.NewGuid().ToString("N"));
+            var store = new ConversationStore(directory);
+            var first = Conversation.Create();
+            var turn = first.Begin("在测试窗口填写中文名字 🌏");
+            turn.AddLog("合成的执行日志，不应进入模型上下文");
+            turn.AddReply("名字已经填好。");
+            turn.AddReply("名字已经填好。");
+            turn.State = "done";
+            store.Save(first);
+            var loaded = new ConversationStore(directory).Load();
+            Check(loaded.Count == 1 && loaded[0].Turns.Count == 1 && loaded[0].Turns[0].Reply == "名字已经填好。" &&
+                loaded[0].Turns[0].ExecutionLog.Contains("合成的执行日志"), "会话重启后恢复用户消息、执行过程和模型回复，重复回复合并");
+            var conversation = loaded[0];
+            var context = conversation.Context();
+            Check(context.Contains(turn.Prompt) && context.Contains(turn.Reply) && !context.Contains("合成的执行日志"),
+                "继续对话只发送之前的用户消息、模型回复和结果，不包含执行日志");
+            var encoded = DesktopProtocol.Decode(DesktopProtocol.EncodeTask("继续确认结果", context));
+            Check(encoded.Get("text") == "继续确认结果" && encoded.Get("context") == context, "当前任务与历史上下文独立传输");
+            conversation.Begin("继续确认结果");
+            Check(!conversation.Context().Contains("继续确认结果"), "当前正在执行的消息不重复进入历史上下文");
+            store.Save(conversation);
+            var other = Conversation.Create();
+            var otherTurn = other.Begin("独立任务");
+            otherTurn.State = "stopped";
+            store.Save(other);
+            loaded = store.Load();
+            Check(loaded.Count == 2 && loaded.Find(c => c.Id == conversation.Id).Turns[1].State == "interrupted" &&
+                !loaded.Find(c => c.Id == other.Id).Context().Contains(turn.Prompt), "会话之间隔离，异常退出的任务标记未完成");
+            var raw = Encoding.UTF8.GetString(File.ReadAllBytes(Path.Combine(directory, conversation.Id + ".dat")));
+            Check(!raw.Contains(turn.Prompt) && !raw.Contains(turn.Reply), "会话历史使用 Windows 当前用户加密保存");
+            foreach (var path in Directory.GetFiles(directory)) File.Delete(path);
+            Directory.Delete(directory);
+        }
+
+        private static void VerifySmokeConversations(string directory)
+        {
+            var conversations = new ConversationStore(directory).Load();
+            var session = conversations.Find(c => c.Turns.Count == 2 && c.Turns[0].Prompt == "会话测试第一轮");
+            Check(conversations.Count == 2 && session != null && session.Turns[0].Reply == "第一轮已完成。" &&
+                session.Turns[1].Prompt == "继续上一轮" && session.Turns[1].Reply == "已根据首轮结果继续。" &&
+                session.Turns[0].State == "done" && session.Turns[1].State == "done", "两轮真实窗口交互的会话历史正确保存且与其他会话隔离");
         }
 
         private static void VerifyRealPipe()
@@ -164,6 +211,20 @@ namespace Freefall.Desktop
                     if (!IsAnswer(input.ReadLine(), "screen-1", true)) { Environment.ExitCode = 1; return; }
                 }
                 output.WriteLine("{\"type\":\"status\",\"state\":\"running\",\"message\":\"已收到任务授权\"}");
+                if (task.Get("text") == "会话测试第一轮" || task.Get("text") == "继续上一轮")
+                {
+                    var followUp = task.Get("text") == "继续上一轮";
+                    var context = task.Get("context");
+                    if (followUp ? string.IsNullOrEmpty(context) || !context.Contains("会话测试第一轮") || !context.Contains("第一轮已完成。") : !string.IsNullOrEmpty(context))
+                    {
+                        Environment.ExitCode = 1;
+                        return;
+                    }
+                    output.WriteLine("{\"type\":\"log\",\"message\":\"已执行夹具操作\"}");
+                    output.WriteLine(followUp ? "{\"type\":\"reply\",\"message\":\"已根据首轮结果继续。\"}" : "{\"type\":\"reply\",\"message\":\"第一轮已完成。\"}");
+                    output.WriteLine("{\"type\":\"status\",\"state\":\"done\",\"message\":\"Brain 已结束任务\"}");
+                    return;
+                }
                 if (DesktopProtocol.Decode(input.ReadLine()).Type != "pause") { Environment.ExitCode = 1; return; }
                 output.WriteLine("{\"type\":\"status\",\"state\":\"paused\",\"message\":\"当前任务已暂停\"}");
                 if (DesktopProtocol.Decode(input.ReadLine()).Type != "resume") { Environment.ExitCode = 1; return; }
