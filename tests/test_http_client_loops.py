@@ -11,6 +11,29 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from freefall.providers._http import _origin, aclose_all, client, post_json, sse_json
+from freefall.config import websocket_base_url
+from freefall.providers import _http
+
+
+def test_windows_tls_includes_trusted_enterprise_roots(monkeypatch):
+    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    monkeypatch.setattr(_http.sys, "platform", "win32")
+    calls = []
+
+    class Context:
+        def load_default_certs(self):
+            calls.append("windows roots")
+
+    context = Context()
+    monkeypatch.setattr(_http.ssl, "create_default_context", lambda **kwargs: context)
+    assert _http.tls_context() is context
+    assert calls == ["windows roots"]
+
+
+def test_configured_http_realtime_endpoint_uses_plain_websocket():
+    assert websocket_base_url("http://gateway.example/v1") == "ws://gateway.example/v1"
+    assert websocket_base_url("https://gateway.example/v1") == "wss://gateway.example/v1"
 
 
 class _Handler(BaseHTTPRequestHandler):

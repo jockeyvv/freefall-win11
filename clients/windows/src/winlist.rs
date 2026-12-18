@@ -43,6 +43,8 @@ pub struct RawWindow {
     /// WS_EX_TOOLWINDOW without WS_EX_APPWINDOW (tooltips, floating palettes
     /// still count: they are the app's pixels; only invisible ones are dropped).
     pub tool: bool,
+    /// Layered, click-through and non-activating window styles.
+    pub click_through_overlay: bool,
     /// DWMWA_EXTENDED_FRAME_BOUNDS: `[left, top, right, bottom]` in physical
     /// pixels, without the invisible resize borders.
     pub bounds: [i32; 4],

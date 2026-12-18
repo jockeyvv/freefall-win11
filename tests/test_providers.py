@@ -331,7 +331,7 @@ def test_working_folder_config_only_adds_capture_exclusions(tmp_path, monkeypatc
     )
 
 
-def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
+def test_base_urls_allow_configured_http_and_refuse_invalid_urls(monkeypatch):
     monkeypatch.delenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", raising=False)
     cfg = Config()
     for vendor in ("openai", "ollama", "lmstudio", "vllm", "openai-compatible"):
@@ -343,11 +343,10 @@ def test_base_urls_refuse_credentials_and_remote_cleartext(monkeypatch):
     with pytest.raises(ValueError) as e:
         cfg.base_url("x")
     assert "s3cret" not in str(e.value)
-    for url in ("http://192.168.1.10:11434/v1", "ftp://example.com", "https://example.com:notaport"):
+    for url in ("ftp://example.com", "https://example.com:notaport"):
         cfg.base_urls["x"] = url
         with pytest.raises(ValueError):
             cfg.base_url("x")
-    monkeypatch.setenv("FREEFALL_ALLOW_CLEARTEXT_BASE_URL", "1")
     cfg.base_urls["x"] = "http://192.168.1.10:11434/v1"
     assert cfg.base_url("x") == "http://192.168.1.10:11434/v1"
 

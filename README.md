@@ -6,7 +6,7 @@ Windows 11 桌面操作 Agent · 自然语言任务 · 视觉驱动 · 一次授
 
 [简体中文](README.zh-CN.md) · [Usage and build guide (中文)](docs/windows-11-usage.zh-CN.md) · [Validation notes (中文)](docs/windows-11-validation.zh-CN.md) · [MIT License](LICENSE)
 
-**Current Windows edition: 0.3.11**
+**Current Windows edition: 0.3.14**
 
 Freefall Win11 lets you describe a desktop task in natural language. It observes the screen, plans each step with a vision model, and operates installed Windows applications using native mouse and keyboard controls.
 
@@ -17,11 +17,12 @@ Freefall Win11 lets you describe a desktop task in natural language. It observes
 | Desktop automation | Open applications, navigate their interfaces, click, type, and verify visible results. |
 | Automatic execution | Authorize a task once and run it automatically, or choose step-by-step confirmation. |
 | Vision models | Configure OpenAI, Anthropic, Gemini, OpenRouter, or compatible local model services. |
-| Credential storage | Remember API keys using Windows DPAPI encryption for the current Windows user. |
+| Model connections | Independently save provider profiles with Windows DPAPI, configure endpoints, and test image recognition. |
 | Screen scope | Share the primary screen or restrict observations and actions to a particular application. |
 | Native desktop client | Start, pause, resume, or stop tasks from the Windows control panel. Double Esc provides an emergency stop. |
 | Conversation history | Continue previous conversations with encrypted local history and clearly scoped recent context. |
 | Operation indicator | See when the Agent is actively controlling the desktop. |
+| Windows compatibility | Windows 11 and legacy Windows 10 capture paths. Windows 10 compatibility is simulated and tested on Windows 11; see the [compatibility notes](docs/windows-11-usage.zh-CN.md). |
 
 ## Getting started
 

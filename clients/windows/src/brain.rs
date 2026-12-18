@@ -40,7 +40,10 @@ pub fn command(python: &Path, addr: SocketAddr, token: &str) -> Command {
     let mut cmd = Command::new(python);
     // -I: isolated, so user site-packages, PYTHONPATH and PYTHONUSERBASE
     // cannot load code into the brain (as freefall-brain.cmd).
-    cmd.args(["-I", "-B", "-m", "freefall.cli", "serve", "--host"])
+    // The desktop protocol and the subprocess log reader are UTF-8 even on
+    // Windows 10 with a legacy system ANSI code page. -I ignores Python env
+    // flags, so request UTF-8 explicitly on the command line.
+    cmd.args(["-I", "-B", "-X", "utf8", "-m", "freefall.cli", "serve", "--host"])
         .arg(addr.ip().to_string())
         .arg("--port")
         .arg(addr.port().to_string())
@@ -356,6 +359,8 @@ mod tests {
             [
                 "-I",
                 "-B",
+                "-X",
+                "utf8",
                 "-m",
                 "freefall.cli",
                 "serve",

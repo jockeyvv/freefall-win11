@@ -66,15 +66,13 @@ public enum KeyCheck {
 
     /// Would the brain send keys to this base URL? The same rule as
     /// `check_base_url` in src/freefall/config.py: http or https with a
-    /// host, no credentials in the URL, and cleartext http only to this Mac
-    /// (or with FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1).
+    /// host and no credentials embedded in the URL.
     public static func brainAllows(baseURL: String, allowCleartext: Bool = false) -> Bool {
         guard let c = URLComponents(string: baseURL), let scheme = c.scheme?.lowercased(),
               let host = c.host, !host.isEmpty, c.user == nil, c.password == nil,
               !(c.percentEncodedHost ?? "").contains("@") else { return false }
         switch scheme {
-        case "https": return true
-        case "http": return allowCleartext || Disclosure.isLoopback(host: host.hasSuffix(".") ? String(host.dropLast()) : host)
+        case "https", "http": return true
         default: return false
         }
     }

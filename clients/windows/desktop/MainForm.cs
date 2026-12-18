@@ -23,15 +23,19 @@ namespace Freefall.Desktop
         private readonly TextBox apiKey = Input(false);
         private readonly TextBox endpoint = Input(false);
         private readonly NumericUpDown taskMinutes = new NumericUpDown { Minimum = 1, Maximum = 60, Value = 10, Dock = DockStyle.Fill };
-        private readonly CheckBox rememberKey = new CheckBox { Text = "记住密钥（当前 Windows 用户）", AutoSize = true };
         private readonly Button forgetKey = ButtonWith("清除密钥缓存", Secondary);
+        private readonly Button saveConnection = ButtonWith("保存连接", Accent);
+        private readonly Label connectionStatus = Caption("连接信息可加密保存到本机。");
         private readonly CredentialCache credentialCache;
+        private ConnectionSettings savedConnections = new ConnectionSettings();
+        private readonly Dictionary<string, CachedCredential> connectionDrafts = new Dictionary<string, CachedCredential>(StringComparer.Ordinal);
+        private Provider displayedProvider;
         private bool restoringCredential;
         private readonly ComboBox provider = Selection();
         private readonly ComboBox mode = Selection();
         private readonly CheckBox taskAuto = new CheckBox { Text = "一次授权，全自动执行", Checked = true, AutoSize = true };
         private readonly Button start = ButtonWith("开始任务", Accent);
-        private readonly Button check = ButtonWith("测试 OpenAI 视觉", Secondary);
+        private readonly Button check = ButtonWith("测试图片识别连接", Secondary);
         private bool checking;
         private readonly Button pause = ButtonWith("暂停", Secondary);
         private readonly Button stop = ButtonWith("紧急停止", Danger);
@@ -77,7 +81,7 @@ namespace Freefall.Desktop
         private bool taskRunning;
         private bool stopping;
         private bool closing;
-        private bool indicatorUnavailable;
+        private bool indicatorWarningShown;
         private string terminalState;
         private string lastError;
 
@@ -102,12 +106,12 @@ namespace Freefall.Desktop
             mode.SelectedIndex = 0;
             provider.Items.AddRange(new object[]
             {
-                new Provider("沿用 Freefall 配置", null, null), new Provider("OpenAI", "openai", "OPENAI_API_KEY"),
-                new Provider("Anthropic", "anthropic", "ANTHROPIC_API_KEY"), new Provider("Gemini", "gemini", "GEMINI_API_KEY"),
-                new Provider("OpenRouter", "openrouter", "OPENROUTER_API_KEY"), new Provider("DeepSeek", "deepseek", "DEEPSEEK_API_KEY"),
-                new Provider("OpenAI 兼容服务", "openai-compatible", "OPENAI_COMPATIBLE_API_KEY"),
-                new Provider("Ollama", "ollama", "OLLAMA_API_KEY"), new Provider("LM Studio", "lmstudio", null),
-                new Provider("vLLM", "vllm", null), new Provider("Vercel AI Gateway", "vercel", "AI_GATEWAY_API_KEY")
+                new Provider("沿用 Freefall 配置", null, null, null), new Provider("OpenAI", "openai", "OPENAI_API_KEY", "https://api.openai.com/v1"),
+                new Provider("Anthropic", "anthropic", "ANTHROPIC_API_KEY", "https://api.anthropic.com/v1"), new Provider("Gemini", "gemini", "GEMINI_API_KEY", "https://generativelanguage.googleapis.com/v1beta"),
+                new Provider("OpenRouter", "openrouter", "OPENROUTER_API_KEY", "https://openrouter.ai/api/v1"), new Provider("DeepSeek", "deepseek", "DEEPSEEK_API_KEY", "https://api.deepseek.com"),
+                new Provider("OpenAI 兼容服务", "openai-compatible", "OPENAI_COMPATIBLE_API_KEY", "http://localhost:8000/v1"),
+                new Provider("Ollama", "ollama", "OLLAMA_API_KEY", "http://localhost:11434/v1"), new Provider("LM Studio", "lmstudio", "LMSTUDIO_API_KEY", "http://localhost:1234/v1"),
+                new Provider("vLLM", "vllm", "VLLM_API_KEY", "http://localhost:8000/v1"), new Provider("Vercel AI Gateway", "vercel", "AI_GATEWAY_API_KEY", "https://ai-gateway.vercel.sh/v1")
             });
             provider.SelectedIndex = 0;
             apiKey.UseSystemPasswordChar = true;
@@ -125,34 +129,25 @@ namespace Freefall.Desktop
             provider.SelectedIndexChanged += (sender, args) =>
             {
                 if (restoringCredential) return;
-                // 切换服务时清除临时密钥，防止上一服务的密钥发到另一接收方。
-                restoringCredential = true;
-                apiKey.Clear();
-                endpoint.Clear();
-                if (((Provider)provider.SelectedItem).Id == "openai")
-                    endpoint.Text = "https://api.openai.com/v1";
-                rememberKey.Checked = ((Provider)provider.SelectedItem).Id == "openai";
-                restoringCredential = false;
-                RestoreCredential(false);
+                RememberDraft();
+                DisplayConnection((Provider)provider.SelectedItem);
                 UpdateControls();
             };
-            model.TextChanged += (sender, args) => UpdateProviderSummary();
+            model.TextChanged += (sender, args) => { UpdateProviderSummary(); ConnectionEdited(); };
             mode.SelectedIndexChanged += (sender, args) => UpdateControls();
             endpoint.TextChanged += (sender, args) =>
             {
                 if (restoringCredential) return;
-                if (apiKey.Text.Length != 0)
-                {
-                    apiKey.Clear();
-                    SetStatus("服务端点已改变，请重新填写该端点的密钥。");
-                }
+                ConnectionEdited();
                 UpdateControls();
             };
-            rememberKey.CheckedChanged += (sender, args) =>
+            apiKey.TextChanged += (sender, args) =>
             {
-                if (!restoringCredential && !rememberKey.Checked) ClearCachedCredential(false);
+                if (restoringCredential) return;
+                ConnectionEdited();
             };
-            forgetKey.Click += (sender, args) => ClearCachedCredential(true);
+            saveConnection.Click += (sender, args) => SaveConnection();
+            forgetKey.Click += (sender, args) => ClearCachedCredential();
             check.Click += (sender, args) => CheckVision();
             start.Click += (sender, args) => StartTask();
             pause.Click += (sender, args) =>
@@ -198,7 +193,7 @@ namespace Freefall.Desktop
             try { conversations.AddRange(conversationStore.Load()); }
             catch (Exception) { SetStatus("无法读取本地会话历史。"); }
             ShowHome();
-            RestoreCredential(true);
+            RestoreConnections();
             SetSettingsVisible(((Provider)provider.SelectedItem).Id == null);
             UpdateControls();
         }
@@ -557,18 +552,24 @@ namespace Freefall.Desktop
             heading.Font = new Font(Font.FontFamily, 13f, FontStyle.Bold);
             options.Controls.Add(heading, 0, 0);
             options.Controls.Add(Field("模型服务", provider), 0, 1);
-            options.Controls.Add(Field("模型 ID（ChatGPT 订阅可留空）", model), 0, 2);
+            options.Controls.Add(Field("模型 ID", model), 0, 2);
             options.Controls.Add(Field("服务端点（可选）", endpoint), 0, 3);
             options.Controls.Add(Field("API 密钥（可选）", apiKey), 0, 4);
-            rememberKey.Margin = new Padding(0, 2, 0, 9);
-            rememberKey.ForeColor = DesktopTheme.Muted;
-            options.Controls.Add(rememberKey, 0, 5);
-            forgetKey.Dock = DockStyle.Top;
-            forgetKey.Margin = new Padding(0, 1, 0, 8);
-            options.Controls.Add(forgetKey, 0, 6);
+            var connectionActions = new TableLayoutPanel { Dock = DockStyle.Top, ColumnCount = 2, AutoSize = true, Margin = new Padding(0, 1, 0, 8) };
+            connectionActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            connectionActions.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
+            saveConnection.Dock = forgetKey.Dock = DockStyle.Fill;
+            saveConnection.Margin = new Padding(0, 0, 5, 0);
+            forgetKey.Margin = new Padding(5, 0, 0, 0);
+            connectionActions.Controls.Add(saveConnection, 0, 0);
+            connectionActions.Controls.Add(forgetKey, 1, 0);
+            options.Controls.Add(connectionActions, 0, 5);
             check.Dock = DockStyle.Top;
-            check.Margin = new Padding(0, 0, 0, 17);
-            options.Controls.Add(check, 0, 7);
+            check.Margin = new Padding(0, 0, 0, 8);
+            options.Controls.Add(check, 0, 6);
+            connectionStatus.MaximumSize = new Size(280, 0);
+            connectionStatus.Margin = new Padding(0, 0, 0, 15);
+            options.Controls.Add(connectionStatus, 0, 7);
             options.Controls.Add(Field("限定应用（可选，填写进程名）", target), 0, 8);
             options.Controls.Add(Field("任务时限（分钟）", taskMinutes), 0, 9);
             scroll.Controls.Add(options);
@@ -645,32 +646,21 @@ namespace Freefall.Desktop
         private async void CheckVision()
         {
             if (checking || process != null) return;
-            if (endpoint.Text.Trim().TrimEnd('/') != "https://api.openai.com/v1")
-            {
-                SetStatus("此测试仅支持官方端点 https://api.openai.com/v1");
-                return;
-            }
-            var name = model.Text.Trim();
-            var key = apiKey.Text.Trim();
-            if (name.Length == 0 || key.Length == 0)
-            {
-                SetStatus("请填写模型 ID 和新密钥。测试不会读取已有密钥。");
-                return;
-            }
-            if (MessageBox.Show(this, "向 OpenAI 官方接口发送一张程序生成的纯色图，可能产生少量费用。不会截屏。继续吗？",
-                "测试视觉模型", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) return;
+            var vendor = (Provider)provider.SelectedItem;
+            string spec, address;
+            if (!ValidateConnection(vendor, out spec, out address)) return;
+            var key = ExecutionKey(vendor);
             checking = true;
             UpdateControls();
-            SaveCredential((Provider)provider.SelectedItem, key);
-            SetStatus("正在测试视觉模型……");
+            ReportConnection("正在测试图片识别连接……");
             try
             {
-                var result = await System.Threading.Tasks.Task.Run(() => VisionCheck.Run(name, key));
-                if (!IsDisposed) { SetStatus(result); WriteLog(result); }
+                var result = await System.Threading.Tasks.Task.Run(() => VisionCheck.Run(spec, vendor.Key, key, address));
+                if (!IsDisposed) ReportConnection(result);
             }
             catch (Exception)
             {
-                if (!IsDisposed) SetStatus("无法启动测试，请检查 Brain 安装和 Python 路径。");
+                if (!IsDisposed) ReportConnection("无法启动测试，请检查 Brain 安装和 Python 路径。");
             }
             finally
             {
@@ -685,18 +675,18 @@ namespace Freefall.Desktop
             if (string.IsNullOrWhiteSpace(task.Text)) { SetStatus("请输入任务指令。"); task.Focus(); return; }
             if (!File.Exists(executable)) { SetStatus("未找到同目录的 freefall-windows.exe。"); return; }
             var vendor = (Provider)provider.SelectedItem;
-            string overrideId;
-            if (!vendor.TrySpec(model.Text, out overrideId)) { SetStatus("请填写所选模型服务的模型 ID。"); model.Focus(); return; }
+            string overrideId, address;
+            if (!ValidateConnection(vendor, out overrideId, out address)) return;
 
             var drive = mode.SelectedIndex == 1;
             var prompt = task.Text.Trim();
             var request = DesktopProtocol.EncodeTask(prompt, selectedConversation.Context());
-            var key = apiKey.Text;
+            var key = ExecutionKey(vendor);
             secrets.Clear();
             if (key.Length != 0) secrets.Add(key);
             RememberInheritedSecrets();
             paused = pauseRequested = taskRunning = stopping = false;
-            indicatorUnavailable = false;
+            indicatorWarningShown = false;
             terminalState = lastError = null;
             historySaveFailed = false;
             if (homeMode)
@@ -712,7 +702,6 @@ namespace Freefall.Desktop
             UpdateConversationList();
             RenderConversation();
             SaveConversation();
-            SaveCredential(vendor, key);
             SetStatus("正在启动本地执行器……");
 
             // 在屏幕授权和首次采集前恢复工作桌面，避免预演或 Drive 使用面板本身作为任务目标。
@@ -721,7 +710,7 @@ namespace Freefall.Desktop
             try
             {
                 process = new DesktopProcess(executable, drive ? "drive" : "dry-run", overrideId, vendor.Key, key,
-                    vendor.AllowsEndpoint ? endpoint.Text.Trim() : null, target.Text.Trim(), (int)taskMinutes.Value * 60,
+                    address, target.Text.Trim(), (int)taskMinutes.Value * 60,
                     line => Post(() => Receive(line)), code => Post(() => Completed(code)),
                     error => Post(() => { if (!stopping) WriteLog(error); }), drive && taskAuto.Checked);
                 process.Send(request);
@@ -928,7 +917,6 @@ namespace Freefall.Desktop
             var idle = process == null && !checking;
             var vendor = provider.SelectedItem as Provider;
             UpdateProviderSummary();
-            check.Visible = vendor != null && vendor.Id == "openai";
             check.Enabled = idle;
             task.Enabled = target.Enabled = provider.Enabled = mode.Enabled = start.Enabled = idle;
             conversationList.Enabled = newConversation.Enabled = idle;
@@ -940,8 +928,8 @@ namespace Freefall.Desktop
             model.Enabled = idle && vendor != null && vendor.Id != null;
             endpoint.Enabled = idle && vendor != null && vendor.AllowsEndpoint;
             apiKey.Enabled = idle && vendor != null && vendor.Key != null;
-            rememberKey.Enabled = idle && vendor != null && vendor.Key != null && CredentialCache.CanRemember(endpoint.Text.Trim());
-            forgetKey.Enabled = idle;
+            saveConnection.Enabled = idle;
+            forgetKey.Enabled = idle && vendor != null && vendor.Key != null;
             stop.Enabled = process != null && !stopping;
             pause.Enabled = stop.Enabled && !pauseRequested;
             pause.Text = paused ? "继续" : "暂停";
@@ -956,10 +944,12 @@ namespace Freefall.Desktop
                 takeoverIndicator.Hide();
                 return;
             }
-            if (!indicatorUnavailable && !takeoverIndicator.Show())
+            var visible = takeoverIndicator.Show();
+            if ((!visible || takeoverIndicator.CompatibilityMode) && !indicatorWarningShown)
             {
-                indicatorUnavailable = true;
-                WriteLog("Windows 无法显示接管提示，仍可连按两次 Esc 停止任务。");
+                indicatorWarningShown = true;
+                WriteLog(visible ? "已启用兼容的边缘泛光、顶部 Agent 提示和光标。" :
+                    "已切换为兼容的任务栏接管提示，仍可连按两次 Esc 停止任务。" + takeoverIndicator.LastFailure);
             }
         }
 
@@ -977,70 +967,147 @@ namespace Freefall.Desktop
             }
         }
 
-        private void RestoreCredential(bool initial)
+        private void RestoreConnections()
         {
             try
             {
-                var saved = credentialCache.Load();
-                if (saved == null) return;
+                savedConnections = credentialCache.Load();
+                restoringCredential = true;
                 for (var i = 0; i < provider.Items.Count; i++)
                 {
                     var vendor = (Provider)provider.Items[i];
-                    if (vendor.Id != saved.Provider || vendor.Key == null || (!initial && i != provider.SelectedIndex)) continue;
-                    restoringCredential = true;
-                    try
-                    {
-                        provider.SelectedIndex = i;
-                        model.Text = saved.Model;
-                        endpoint.Text = saved.Endpoint;
-                        apiKey.Text = saved.Key;
-                        rememberKey.Checked = true;
-                        if (!initial || selectedConversation == null || selectedConversation.Turns.Count == 0)
-                            SetStatus("已恢复当前 Windows 用户的加密密钥缓存。");
-                    }
-                    finally { restoringCredential = false; }
-                    return;
+                    if ((vendor.Id ?? string.Empty) != savedConnections.ActiveProvider) continue;
+                    provider.SelectedIndex = i;
+                    break;
                 }
+                DisplayConnection((Provider)provider.SelectedItem);
             }
-            catch (Exception) { SetStatus("无法读取密钥缓存，可重新填写密钥或清除缓存。"); }
+            catch (Exception)
+            {
+                DisplayConnection((Provider)provider.SelectedItem);
+                ReportConnection("无法读取保存的连接，可重新填写并保存。");
+            }
+            finally { restoringCredential = false; }
         }
 
-        private void SaveCredential(Provider vendor, string key)
+        private string CurrentEndpoint(Provider vendor)
         {
-            if (!rememberKey.Checked || vendor.Key == null || string.IsNullOrWhiteSpace(key)) return;
-            if (!CredentialCache.CanRemember(endpoint.Text.Trim()))
-            {
-                WriteLog("密钥缓存需要填写明确的 HTTPS 或本地回环服务端点。");
-                return;
-            }
-            try
-            {
-                credentialCache.Save(new CachedCredential(vendor.Id, model.Text.Trim(), endpoint.Text.Trim(), key));
-                WriteLog("密钥已保存到当前 Windows 用户的加密缓存。");
-            }
-            catch (Exception) { WriteLog("密钥缓存写入失败，本次任务仍可执行。"); }
+            if (!vendor.AllowsEndpoint) return string.Empty;
+            var address = CredentialCache.NormalizeEndpoint(endpoint.Text);
+            return address.Length == 0 ? vendor.DefaultEndpoint : address;
         }
 
-        private void ClearCachedCredential(bool clearField)
+        private string ExecutionKey(Provider vendor)
+        {
+            var key = apiKey.Text.Trim();
+            // Explicitly configured gateways may use the selected service's
+            // environment key, just as they can use the entered key.
+            if (key.Length == 0 && vendor.Key != null)
+            {
+                key = Environment.GetEnvironmentVariable(vendor.Key) ?? string.Empty;
+                if (key.Length == 0 && vendor.Id == "anthropic") key = Environment.GetEnvironmentVariable("CLAUDE_API_KEY") ?? string.Empty;
+                if (key.Length == 0 && vendor.Id == "gemini") key = Environment.GetEnvironmentVariable("GOOGLE_API_KEY") ?? string.Empty;
+                if (key.Length == 0 && (vendor.Id == "lmstudio" || vendor.Id == "vllm")) key = Environment.GetEnvironmentVariable("OPENAI_COMPATIBLE_API_KEY") ?? string.Empty;
+            }
+            return key;
+        }
+
+        private void RememberDraft()
+        {
+            if (displayedProvider == null || displayedProvider.Id == null) return;
+            connectionDrafts[displayedProvider.Id] = new CachedCredential(displayedProvider.Id, model.Text,
+                endpoint.Text, apiKey.Text);
+        }
+
+        private void DisplayConnection(Provider vendor)
+        {
+            displayedProvider = vendor;
+            CachedCredential profile = null;
+            var isDraft = vendor.Id != null && connectionDrafts.TryGetValue(vendor.Id, out profile);
+            if (!isDraft && vendor.Id != null) savedConnections.Profiles.TryGetValue(vendor.Id, out profile);
+            restoringCredential = true;
+            try
+            {
+                model.Text = profile == null ? string.Empty : profile.Model;
+                endpoint.Text = profile == null ? vendor.DefaultEndpoint ?? string.Empty : profile.Endpoint;
+                apiKey.Text = profile == null ? string.Empty : profile.Key;
+            }
+            finally { restoringCredential = false; }
+            ReportConnection(isDraft ? "已恢复该服务的编辑内容。" : profile != null ? "已恢复保存的连接信息。" : "连接信息可加密保存到本机。");
+        }
+
+        private void ConnectionEdited()
+        {
+            if (restoringCredential || displayedProvider == null) return;
+            ReportConnection("连接信息已修改，点击保存连接后可在重启时恢复。");
+        }
+
+        private void ReportConnection(string message)
+        {
+            connectionStatus.Text = message;
+            connectionStatus.ForeColor = message.Contains("失败") || message.Contains("拒绝") || message.Contains("无效") || message.Contains("无法")
+                ? Danger : message.Contains("通过") || message.Contains("已保存") ? Accent : DesktopTheme.Muted;
+        }
+
+        private bool ValidateConnection(Provider vendor, out string spec, out string address)
+        {
+            address = CurrentEndpoint(vendor);
+            if (!vendor.TrySpec(model.Text, out spec))
+            {
+                SetSettingsVisible(true); ReportConnection("请填写所选模型服务的模型 ID。"); model.Focus(); return false;
+            }
+            if (!vendor.AllowsEndpoint) return true;
+            if (!CredentialCache.IsValidEndpoint(address))
+            {
+                SetSettingsVisible(true); ReportConnection("服务端点无效，请填写完整的 HTTP 或 HTTPS 地址，密钥请单独填写。"); endpoint.Focus(); return false;
+            }
+            return true;
+        }
+
+        private ConnectionSettings CopySavedConnections()
+        {
+            var copy = new ConnectionSettings { ActiveProvider = savedConnections.ActiveProvider };
+            foreach (var profile in savedConnections.Profiles) copy.Profiles.Add(profile.Key, profile.Value);
+            return copy;
+        }
+
+        private void SaveConnection()
+        {
+            var vendor = (Provider)provider.SelectedItem;
+            string spec, address;
+            if (!ValidateConnection(vendor, out spec, out address)) return;
+            try
+            {
+                var updated = CopySavedConnections();
+                updated.ActiveProvider = vendor.Id ?? string.Empty;
+                if (vendor.Id != null) updated.Profiles[vendor.Id] = new CachedCredential(vendor.Id, model.Text.Trim(), address,
+                    apiKey.Text.Trim());
+                credentialCache.Save(updated);
+                savedConnections = updated;
+                RememberDraft();
+                ReportConnection("连接信息已保存，API 密钥由当前 Windows 用户加密保护。");
+            }
+            catch (Exception) { ReportConnection("连接信息保存失败，请检查本地存储权限。"); }
+        }
+
+        private void ClearCachedCredential()
         {
             try
             {
-                if (!clearField)
+                var vendor = (Provider)provider.SelectedItem;
+                CachedCredential saved;
+                if (vendor.Id != null && savedConnections.Profiles.TryGetValue(vendor.Id, out saved))
                 {
-                    var saved = credentialCache.Load();
-                    if (saved == null || saved.Provider != ((Provider)provider.SelectedItem).Id) return;
+                    var updated = CopySavedConnections();
+                    updated.Profiles[vendor.Id] = new CachedCredential(saved.Provider, saved.Model, saved.Endpoint, string.Empty);
+                    credentialCache.Save(updated);
+                    savedConnections = updated;
                 }
-                credentialCache.Clear();
-                if (clearField)
-                {
-                    restoringCredential = true;
-                    apiKey.Clear();
-                    rememberKey.Checked = false;
-                    restoringCredential = false;
-                }
-                SetStatus("密钥缓存已清除。");
+                apiKey.Clear();
+                RememberDraft();
+                ReportConnection("已清除当前服务的密钥缓存，模型与端点已保留。");
             }
-            catch (Exception) { SetStatus("密钥缓存清除失败，请重试。"); }
+            catch (Exception) { ReportConnection("密钥缓存清除失败，请重试。"); }
         }
 
         private void WriteLog(string detail)
@@ -1070,9 +1137,10 @@ namespace Freefall.Desktop
         {
             internal readonly string Id;
             internal readonly string Key;
+            internal readonly string DefaultEndpoint;
             private readonly string label;
 
-            internal Provider(string label, string id, string key) { this.label = label; Id = id; Key = key; }
+            internal Provider(string label, string id, string key, string defaultEndpoint) { this.label = label; Id = id; Key = key; DefaultEndpoint = defaultEndpoint; }
             internal bool AllowsEndpoint { get { return Id != null; } }
 
             internal bool TrySpec(string model, out string spec)

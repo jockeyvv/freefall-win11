@@ -16,7 +16,7 @@ from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from ..config import Config, split_spec
-from .dexter import DexterPointer, PointerError, PointResult, check_url, cleartext_remote
+from .dexter import DexterPointer, PointerError, PointResult, check_url
 
 __all__ = ["Pointer", "PointResult", "PointerError", "get_pointer", "pointer_url", "guard_for"]
 
@@ -42,11 +42,6 @@ def pointer_url(spec: str, cfg: Config) -> str:
     if not url:
         raise PointerError("pointer dexter needs FREEFALL_DEXTER_URL (for example ws://127.0.0.1:8770/ws)")
     check_url(url)
-    if cleartext_remote(url) and not cfg.dexter_allow_cleartext:
-        raise PointerError(
-            f"{url} would send app frames to another host unencrypted. Use wss:// or an SSH tunnel to a "
-            "127.0.0.1 port, or set FREEFALL_DEXTER_ALLOW_CLEARTEXT=1 on a network you trust"
-        )
     return url
 
 

@@ -18,8 +18,8 @@ use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
-use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, HMODULE, LPARAM, RECT, REGDB_E_CLASSNOTREG};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
@@ -54,13 +54,20 @@ struct D3d {
 
 impl D3d {
     fn new() -> Result<D3d, String> {
+        Self::with_driver(D3D_DRIVER_TYPE_HARDWARE).or_else(|hardware_error| {
+            Self::with_driver(D3D_DRIVER_TYPE_WARP)
+                .map_err(|software_error| format!("{hardware_error}; WARP: {software_error}"))
+        })
+    }
+
+    fn with_driver(driver: D3D_DRIVER_TYPE) -> Result<D3d, String> {
         let mut device: Option<ID3D11Device> = None;
         let mut context: Option<ID3D11DeviceContext> = None;
         // SAFETY: out pointers are valid for the call.
         unsafe {
             D3D11CreateDevice(
                 None,
-                D3D_DRIVER_TYPE_HARDWARE,
+                driver,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 None,
@@ -143,9 +150,13 @@ impl Stream {
         let session = pool.CreateCaptureSession(&item).map_err(err("session"))?;
         // Pointer position is reported separately. The approval dialog moves
         // the pointer, which must not change the pixels used to verify a target.
-        session
-            .SetIsCursorCaptureEnabled(false)
-            .map_err(err("cursor capture"))?;
+        if let Err(error) = session.SetIsCursorCaptureEnabled(false) {
+            // Windows 10 1903/1909 has window/monitor capture, but not the
+            // optional cursor toggle (added in 2004).
+            if !matches!(error.code(), E_NOINTERFACE | E_NOTIMPL) {
+                return Err(err("cursor capture")(error));
+            }
+        }
         session.StartCapture().map_err(err("start"))?;
         Ok(Stream {
             pool,
@@ -251,13 +262,24 @@ fn monitors() -> Vec<Monitor> {
 }
 
 pub struct WinCapture {
-    d3d: D3d,
+    wgc: Option<WgcCapture>,
     jpeg: Jpeg,
     monitors: Vec<Monitor>,
-    /// Open streams: monitors keyed by -(display id), windows by HWND.
-    streams: HashMap<isize, Stream>,
     /// Private mode: the bound app instance. None: full screen only.
     target: Option<TargetBinding>,
+}
+
+struct WgcCapture {
+    d3d: D3d,
+    interop: IGraphicsCaptureItemInterop,
+    /// Open streams: monitors keyed by -(display id), windows by HWND.
+    streams: HashMap<isize, Stream>,
+}
+
+fn legacy_supported(private: bool, error: windows::core::HRESULT) -> bool {
+    // An absent graphics API is a compatibility condition, not an explicit
+    // access denial. A private capture must still use per-window graphics.
+    !private && matches!(error, E_NOINTERFACE | E_NOTIMPL | REGDB_E_CLASSNOTREG)
 }
 
 impl WinCapture {
@@ -267,26 +289,69 @@ impl WinCapture {
         let session = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }
             .ok()
             .map(|_| session);
-        let supported =
-            GraphicsCaptureSession::IsSupported().map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
-        if let Some(why) = frame::capture_unavailable(session, supported) {
+        if let Some(why) = frame::capture_unavailable(session, Ok(true)) {
             return Err(why);
         }
         let monitors = monitors();
         if monitors.is_empty() {
             return Err("capture: no monitor".into());
         }
+        let build = super::system_build();
+        let private = target.is_some();
+        if private && build.is_some_and(|build| build < 18362) {
+            return Err("capture: 此 Windows 版本不支持限定应用捕获，请将限定应用字段留空以使用全屏兼容采集，或更新至 Windows 10 1903 及更高版本。".into());
+        }
+        // Windows 10 versions before 1903 cannot create WGC items from a
+        // monitor handle. Avoid even activating that API on these systems.
+        let wgc = if build.is_some_and(|build| build < 18362) {
+            None
+        } else {
+            Self::wgc(private, build, session)?
+        };
         Ok(WinCapture {
-            d3d: D3d::new()?,
+            wgc,
             jpeg: Jpeg::new()?,
             monitors,
-            streams: HashMap::new(),
             target,
         })
     }
 
-    fn interop() -> Result<IGraphicsCaptureItemInterop, String> {
-        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().map_err(err("interop"))
+    pub fn is_legacy(&self) -> bool {
+        self.wgc.is_none()
+    }
+
+    fn wgc(private: bool, build: Option<u32>, session: Option<u32>) -> Result<Option<WgcCapture>, String> {
+        match GraphicsCaptureSession::IsSupported() {
+            Ok(true) => {}
+            // A display lacking the modern capture capability (e.g. older
+            // graphics drivers or a remote desktop) can use GDI once the user
+            // authorizes the full-screen capture. Explicit denial stays an error.
+            Ok(false) if !private => return Ok(None),
+            Err(error) if legacy_supported(private, error.code()) => return Ok(None),
+            other => {
+                let supported = other.map_err(|e| format!("{} ({:#010x})", e.message(), e.code().0));
+                return Err(frame::capture_unavailable(session, supported).unwrap_or("capture: unavailable".into()));
+            }
+        }
+        match windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>() {
+            Ok(interop) => match D3d::new() {
+                Ok(d3d) => Ok(Some(WgcCapture {
+                    d3d,
+                    interop,
+                    streams: HashMap::new(),
+                })),
+                Err(error) if !private && !error.contains("0x80070005") => Ok(None),
+                Err(error) => Err(error),
+            },
+            Err(error) if legacy_supported(private, error.code()) => Ok(None),
+            Err(error) if error.code() == E_NOINTERFACE => {
+                let version = build.map_or_else(|| "未知".into(), |build| build.to_string());
+                Err(format!(
+                    "capture: Windows build {version} 不支持指定窗口或显示器的捕获接口（{error}）。限定应用模式需要 Windows 10 1903（18362）或更高版本。"
+                ))
+            }
+            Err(error) => Err(err("interop")(error)),
+        }
     }
 
     /// Re-enumerate monitors and drop streams whose layout moved (#748).
@@ -301,8 +366,10 @@ impl WinCapture {
         }
         let old_pairs: Vec<(isize, [i32; 4])> = self.monitors.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
         let new_pairs: Vec<(isize, [i32; 4])> = fresh.iter().map(|m| (m.handle.0 as isize, m.rect)).collect();
-        for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
-            self.streams.remove(&key);
+        if let Some(wgc) = &mut self.wgc {
+            for key in winlist::stale_monitor_keys(&old_pairs, &new_pairs) {
+                wgc.streams.remove(&key);
+            }
         }
         self.monitors = fresh;
     }
@@ -314,31 +381,31 @@ impl WinCapture {
             .get(display.wrapping_sub(1) as usize)
             .ok_or("capture: unknown display")?;
         let key = -(display as isize);
-        if !self.streams.contains_key(&key) {
+        let wgc = self.wgc.as_mut().ok_or("capture: WGC monitor unavailable")?;
+        if !wgc.streams.contains_key(&key) {
             // SAFETY: a monitor handle from EnumDisplayMonitors.
             let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
-            self.streams.insert(key, Stream::open(&self.d3d, item)?);
+                unsafe { wgc.interop.CreateForMonitor(m.handle) }.map_err(err("monitor item"))?;
+            wgc.streams.insert(key, Stream::open(&wgc.d3d, item)?);
         }
-        let d3d = &self.d3d;
-        let img = self.streams.get_mut(&key).unwrap().latest(d3d)?;
+        let img = wgc.streams.get_mut(&key).unwrap().latest(&wgc.d3d)?;
         Ok((img, m.rect))
     }
 
     fn window_image(&mut self, hwnd: isize) -> Result<&Bgra, String> {
-        if !self.streams.contains_key(&hwnd) {
+        let wgc = self.wgc.as_mut().ok_or("capture: private capture requires WGC")?;
+        if !wgc.streams.contains_key(&hwnd) {
             // SAFETY: a top-level window handle of the bound target, checked by the caller.
             let item: GraphicsCaptureItem =
-                unsafe { Self::interop()?.CreateForWindow(probe::hwnd(hwnd)) }.map_err(|error| {
+                unsafe { wgc.interop.CreateForWindow(probe::hwnd(hwnd)) }.map_err(|error| {
                     format!(
                         "capture: window item: {error} (class {})",
                         probe::class_name(probe::hwnd(hwnd))
                     )
                 })?;
-            self.streams.insert(hwnd, Stream::open(&self.d3d, item)?);
+            wgc.streams.insert(hwnd, Stream::open(&wgc.d3d, item)?);
         }
-        let d3d = &self.d3d;
-        self.streams.get_mut(&hwnd).unwrap().latest(d3d)
+        wgc.streams.get_mut(&hwnd).unwrap().latest(&wgc.d3d)
     }
 
     fn encode(&self, img: Bgra, owner: Option<TargetBinding>) -> Result<Frame, String> {
@@ -399,6 +466,21 @@ impl Capture for WinCapture {
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String> {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region.
+            if self.wgc.is_none() {
+                if monitors() != self.monitors {
+                    return Err("capture: monitor layout changed before legacy capture".into());
+                }
+                let monitor = self
+                    .monitors
+                    .get(display.wrapping_sub(1) as usize)
+                    .ok_or("capture: unknown display")?;
+                let img = super::legacy_capture::grab(monitor.rect)?;
+                if monitors() != self.monitors {
+                    return Err("capture: monitor layout changed during legacy capture".into());
+                }
+                let img = frame::crop(&img, [monitor.rect[0] as f64, monitor.rect[1] as f64], plan.region)?;
+                return self.encode(img, None);
+            }
             let (img, rect) = self.monitor_stream(display)?;
             let img = frame::crop(img, [rect[0] as f64, rect[1] as f64], plan.region)?;
             return self.encode(img, None);
@@ -426,7 +508,11 @@ impl Capture for WinCapture {
         }
         // Close streams of windows that are gone; the monitor streams stay.
         let live: Vec<isize> = wanted.iter().map(|(h, _, _)| *h).collect();
-        self.streams.retain(|k, _| *k < 0 || live.contains(k));
+        self.wgc
+            .as_mut()
+            .ok_or("capture: private capture requires WGC")?
+            .streams
+            .retain(|k, _| *k < 0 || live.contains(k));
         let mut images: Vec<(Bgra, [f64; 4], [f64; 4])> = Vec::new();
         for (hwnd, rect, part) in wanted {
             let img = self.window_image(hwnd)?.clone();
@@ -435,7 +521,11 @@ impl Capture for WinCapture {
             // are dropped, never composited.
             let (pid, _) = probe::owner_of(probe::hwnd(hwnd));
             if pid != target.pid || probe::start_time(pid) != Some(target.start_time) {
-                self.streams.remove(&hwnd);
+                self.wgc
+                    .as_mut()
+                    .ok_or("capture: private capture requires WGC")?
+                    .streams
+                    .remove(&hwnd);
                 continue;
             }
             images.push((img, rect, part));
@@ -453,5 +543,68 @@ impl Capture for WinCapture {
             .collect();
         let img = frame::composite(plan.region, &layers);
         self.encode(img, Some(target))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+
+    #[test]
+    fn legacy_capture_only_for_pre_1903_full_screen_without_interop() {
+        assert!(legacy_supported(false, E_NOINTERFACE));
+        assert!(legacy_supported(false, E_NOTIMPL));
+        assert!(legacy_supported(false, REGDB_E_CLASSNOTREG));
+        assert!(!legacy_supported(true, E_NOINTERFACE));
+        assert!(!legacy_supported(true, REGDB_E_CLASSNOTREG));
+        assert!(!legacy_supported(false, E_ACCESSDENIED));
+    }
+
+    #[test]
+    #[ignore = "requires a Windows graphics runtime"]
+    fn software_d3d_capture_device_initializes() {
+        super::super::init().unwrap();
+        D3d::with_driver(D3D_DRIVER_TYPE_WARP).unwrap();
+    }
+
+    // Runs only on a deliberately unlocked interactive Windows desktop. No
+    // pixels leave this process; exercise the actual DIB/readback/JPEG path.
+    #[test]
+    #[ignore = "requires an unlocked Windows desktop"]
+    fn legacy_monitor_backend_captures_and_encodes() {
+        super::super::init().unwrap();
+        let mut capture = WinCapture {
+            wgc: None,
+            monitors: monitors(),
+            jpeg: Jpeg::new().unwrap(),
+            target: None,
+        };
+        let region = capture.display_bounds(1).unwrap();
+        let frame = capture
+            .grab(
+                1,
+                &CapturePlan {
+                    region,
+                    keep: None,
+                    windows: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(frame.owner, None);
+        assert!(frame.width > 0 && frame.height > 0);
+        assert!(frame.jpeg.starts_with(&[0xff, 0xd8]));
+        assert!(
+            capture
+                .grab(
+                    1,
+                    &CapturePlan {
+                        region,
+                        keep: Some(vec![region]),
+                        windows: Some(1)
+                    }
+                )
+                .is_err()
+        );
     }
 }

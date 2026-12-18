@@ -35,22 +35,37 @@ public static class TestWindows {
 
   public static IntPtr FindIndicator(string title) { return FindWindow(null, title); }
 
-  public static bool SafeIndicator(IntPtr hwnd, int owner) {
-    uint pid, affinity;
+  public static bool ClickThroughIndicator(IntPtr hwnd, int owner) {
+    uint pid;
     GetWindowThreadProcessId(hwnd, out pid);
     const int required = 0x08000000 | 0x00080000 | 0x00000080 | 0x00000020 | 0x00000008;
-    return pid == owner && IsWindowVisible(hwnd) && (GetWindowLongW(hwnd, -20) & required) == required &&
-      GetWindowDisplayAffinity(hwnd, out affinity) && affinity == 0x11;
+    return pid == owner && IsWindowVisible(hwnd) && (GetWindowLongW(hwnd, -20) & required) == required;
+  }
+  public static bool SafeIndicator(IntPtr hwnd, int owner) {
+    uint affinity;
+    return ClickThroughIndicator(hwnd,owner) && GetWindowDisplayAffinity(hwnd, out affinity) && affinity == 0x11;
+  }
+  public static bool NarrowIndicator(IntPtr hwnd) {
+    Rect rect;
+    return GetWindowRect(hwnd,out rect) && Math.Min(rect.Right-rect.Left,rect.Bottom-rect.Top) <= 160;
   }
   public static bool PointerPassesThrough(IntPtr target, IntPtr marker) {
     Rect rect;
     if (!GetWindowRect(target, out rect)) return false;
     var p = new Point { X = (rect.Left + rect.Right) / 2, Y = (rect.Top + rect.Bottom) / 2 };
-    if (!SetCursorPos(p.X, p.Y)) return false;
-    System.Threading.Thread.Sleep(100);
+    if (!SetCursorPos(p.X, p.Y)) { Console.WriteLine("SetCursorPos failed"); return false; }
+    System.Threading.Thread.Sleep(250);
     Rect markerRect;
-    return GetWindowRect(marker, out markerRect) && markerRect.Left == p.X - 24 && markerRect.Top == p.Y - 24 &&
-      GetAncestor(WindowFromPoint(p), 2) == target && GetAncestor(WindowFromPoint(new Point { X = p.X + 9, Y = p.Y }), 2) == target;
+    bool shown = GetWindowRect(marker, out markerRect);
+    var hit = GetAncestor(WindowFromPoint(p), 2);
+    var ringHit = GetAncestor(WindowFromPoint(new Point { X = p.X + 9, Y = p.Y }), 2);
+    if (!shown || markerRect.Left != p.X - 24 || markerRect.Top != p.Y - 24 || hit != target || ringHit != target) {
+      Point cursor;
+      GetCursorPos(out cursor);
+      Console.WriteLine("Pointer probe target={0} at {1},{2}; cursor={3},{4}; marker={5} at {6},{7}; hit={8}, ringHit={9}", target,p.X,p.Y,cursor.X,cursor.Y,shown,markerRect.Left,markerRect.Top,hit,ringHit);
+      return false;
+    }
+    return true;
   }
 
   public static void Activate(IntPtr hwnd) {
@@ -118,7 +133,7 @@ $previous = $env:FREEFALL_DESKTOP_SMOKE
 $previousConversations = $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS
 $env:FREEFALL_DESKTOP_SMOKE = '1'
 $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS = Join-Path $folder ('conversations-' + [Guid]::NewGuid().ToString('N'))
-$target = $app = $null
+$target = $app = $compatible = $null
 try {
     $target = Start-Process -FilePath $fixture -ArgumentList '--test-window' -WindowStyle Normal -PassThru
     $targetHandle = Wait-For '工作窗口夹具' { $target.Refresh(); if ($target.MainWindowHandle -ne [IntPtr]::Zero) { $target.MainWindowHandle } }
@@ -149,6 +164,7 @@ try {
     Confirm-Window '授权本次全自动任务' '允许'
     $null = Wait-For '屏幕授权关闭后恢复工作窗口' { [TestWindows]::GetForegroundWindow() -eq $targetHandle }
     $edge = Wait-For '接管边缘及提示显示' { $h = [TestWindows]::FindIndicator('Freefall Agent 正在操作电脑'); if ([TestWindows]::SafeIndicator($h, $app.Id)) { $h } }
+    $glow = Wait-For '窄边缘泛光显示' { $h = [TestWindows]::FindIndicator('Freefall Agent 边缘泛光'); if ([TestWindows]::SafeIndicator($h, $app.Id) -and [TestWindows]::NarrowIndicator($h)) { $h } }
     $marker = Wait-For '接管光标显示' { $h = [TestWindows]::FindIndicator('Freefall Agent 光标'); if ([TestWindows]::SafeIndicator($h, $app.Id)) { $h } }
     if ([TestWindows]::GetForegroundWindow() -ne $targetHandle -or ![TestWindows]::PointerPassesThrough($targetHandle, $marker)) { throw '接管提示遮挡目标或改变前台焦点。' }
     $null = [TestWindows]::ShowWindow($panelHandle, 9)
@@ -198,10 +214,21 @@ try {
     $null = Wait-For '从首页打开历史会话' { Find-Uia $panel '发送' }
     & $fixture '--verify-conversations' $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS
     if ($LASTEXITCODE -ne 0) { throw '会话保存验收失败。' }
+    $compatible = Start-Process -FilePath $fixture -ArgumentList '--test-compatible-indicator' -WindowStyle Normal -PassThru
+    $compatHandle = Wait-For '旧 Windows 提示窗口夹具' { $compatible.Refresh(); if ($compatible.MainWindowHandle -ne [IntPtr]::Zero) { $compatible.MainWindowHandle } }
+    $compatBanner = Wait-For '旧 Windows 顶部提示' { $h = [TestWindows]::FindIndicator('Freefall Agent 正在操作电脑'); if ([TestWindows]::ClickThroughIndicator($h, $compatible.Id) -and [TestWindows]::NarrowIndicator($h)) { $h } }
+    $compatEdge = Wait-For '旧 Windows 泛光' { $h = [TestWindows]::FindIndicator('Freefall Agent 边缘泛光'); if ([TestWindows]::ClickThroughIndicator($h, $compatible.Id) -and [TestWindows]::NarrowIndicator($h)) { $h } }
+    $compatPointer = Wait-For '旧 Windows 光标' { $h = [TestWindows]::FindIndicator('Freefall Agent 光标'); if ([TestWindows]::ClickThroughIndicator($h, $compatible.Id)) { $h } }
+    [TestWindows]::Activate($compatHandle)
+    $null = Wait-For '兼容提示不抢占前台' { [TestWindows]::GetForegroundWindow() -eq $compatHandle }
+    if (![TestWindows]::PointerPassesThrough($compatHandle,$compatPointer)) { throw '兼容接管光标遮挡目标' }
+    $null = $compatible.CloseMainWindow(); if(!$compatible.WaitForExit(5000)) { throw '兼容提示关闭失败' }
+    $null = Wait-For '兼容泛光清理' { ![TestWindows]::IsWindowVisible($compatBanner) -and ![TestWindows]::IsWindowVisible($compatEdge) -and ![TestWindows]::IsWindowVisible($compatPointer) }
+    Write-Output '通过：模拟旧版 Win10 捕获排除不可用，顶部提示、窄边缘泛光及光标仍显示，鼠标可穿透并在关闭时清理。'
 } finally {
     $env:FREEFALL_DESKTOP_SMOKE = $previous
     $env:FREEFALL_DESKTOP_TEST_CONVERSATIONS = $previousConversations
-    foreach ($process in @($app, $target)) {
+    foreach ($process in @($compatible, $app, $target)) {
         if ($process -and !$process.HasExited) { $null = $process.CloseMainWindow(); $null = $process.WaitForExit(5000) }
     }
 }

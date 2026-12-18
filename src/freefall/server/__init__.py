@@ -23,6 +23,7 @@ from pathlib import Path
 from websockets.asyncio.server import serve as listen
 from websockets.exceptions import ConnectionClosed, InvalidMessage, InvalidUpgrade
 
+from ..redact import error_text
 from .dispatch import DryRunOnly, MissingKey
 from .session import Session
 
@@ -168,11 +169,32 @@ class Hub:
                     SyntaxError,
                     struct.error,
                     OSError,
-                ):
+                ) as exc:
+                    code = "bad_event"
+                    message = "Invalid event or busy session"
+                    if s.owner and s.platform == "windows" and "desktop.pause" in s.capabilities:
+                        # The desktop client owns this local session. Identify the
+                        # rejected event and a redacted reason, without echoing
+                        # the event payload or credentials in its visible log.
+                        event_type = "media.frame" if isinstance(msg, bytes) else "event"
+                        if isinstance(msg, str) and len(msg) <= 65536:
+                            try:
+                                event = json.loads(msg)
+                                name = event.get("type") if isinstance(event, dict) else None
+                                if name in (
+                                    "input.text.append", "memory.set", "media.frame.meta", "client.state",
+                                    "computer.command.results", "confirm.reply", "ax.elements", "ax.result",
+                                ):
+                                    event_type = name
+                            except (ValueError, RecursionError):
+                                pass
+                        if event_type in ("input.text.append", "memory.set"):
+                            code = "bad_task_event"
+                        message = f"{event_type}: {error_text(exc)}"
                     await s.emit(
                         "error",
-                        code="bad_event",
-                        message="Invalid event or busy session",
+                        code=code,
+                        message=message,
                     )
         except (ValueError, TypeError, KeyError, IndexError, RecursionError, TimeoutError):
             await ws.close(1008, "invalid session.create or missing consent")

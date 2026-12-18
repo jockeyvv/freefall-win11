@@ -543,12 +543,11 @@ def test_url_errors_never_print_a_secret():
         assert "hunter2" not in line and "hunter2" not in (fix or "")
 
 
-def test_remote_cleartext_needs_an_explicit_opt_in(monkeypatch, empty_config):
+def test_remote_pointer_url_connects_without_extra_opt_in(monkeypatch, empty_config):
+    monkeypatch.delenv("FREEFALL_DEXTER_ALLOW_CLEARTEXT", raising=False)
     cfg = load_config(empty_config)
-    with pytest.raises(PointerError, match="unencrypted"):
-        pointer_url("dexter:ws://10.0.0.5:8765/ws", cfg)
-    with pytest.raises(PointerError, match="unencrypted"):
-        pointer_url("dexter:ws://gpu.example:8765/ws", cfg)
+    assert pointer_url("dexter:ws://10.0.0.5:8765/ws", cfg) == "ws://10.0.0.5:8765/ws"
+    assert pointer_url("dexter:ws://gpu.example:8765/ws", cfg) == "ws://gpu.example:8765/ws"
     monkeypatch.setenv("FREEFALL_DEXTER_ALLOW_CLEARTEXT", "1")
     cfg = load_config(empty_config)
     assert cfg.dexter_allow_cleartext is True
@@ -570,7 +569,7 @@ def test_doctor_pointer_check():
     line, fix = pointer_check(Config(pointer="dexter:ws://127.0.0.1:8770/ws"), probe=up)
     assert "ok, model dexter-1-0.8b" in line and fix is None
     line, fix = pointer_check(Config(pointer="dexter:ws://10.1.2.3:8765/ws"), probe=up)
-    assert "MISCONFIGURED" in line and "unencrypted" in fix
+    assert "ok, model dexter-1-0.8b" in line and fix is None
     line, fix = pointer_check(Config(pointer="dexter:ws://10.1.2.3:8765/ws", dexter_allow_cleartext=True), probe=up)
     assert "WARNING" in line and "unencrypted" in line and fix is None
     line, fix = pointer_check(Config(pointer="dexter:ws://127.0.0.1:8770/ws"), probe=down)

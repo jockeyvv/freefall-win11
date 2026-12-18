@@ -44,13 +44,7 @@ namespace Freefall.Desktop
             start.Arguments = string.Join(" ", args.Select(DesktopProtocol.QuoteArgument));
             using (var current = Process.GetCurrentProcess())
                 start.EnvironmentVariables["FREEFALL_DESKTOP_GUI_PID"] = current.Id.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            if (!string.IsNullOrEmpty(keyName) && !string.IsNullOrEmpty(key)) start.EnvironmentVariables[keyName] = key;
-            if (!string.IsNullOrEmpty(provider) && !string.IsNullOrEmpty(endpoint))
-            {
-                // 使用 Brain 既有端点变量和校验，信息只传给此任务的进程。
-                var vendor = provider.Split(new[] { ':' }, 2)[0].ToUpperInvariant().Replace('-', '_');
-                start.EnvironmentVariables["FREEFALL_" + vendor + "_BASE_URL"] = endpoint;
-            }
+            ModelConnection.Apply(start, provider, keyName, key, endpoint);
 
             child = new Process { StartInfo = start };
             child.OutputDataReceived += (sender, data) => { if (data.Data != null) output(data.Data); };

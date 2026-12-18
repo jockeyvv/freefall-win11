@@ -213,6 +213,9 @@ fn run(
         return Err("会话上下文超过允许长度".into());
     }
     status("start", "正在准备 Windows 会话")?;
+    if let Some(build) = win::system_build() {
+        emit(json!({"type":"log", "message":format!("Windows 内部版本：{build}")}))?;
+    }
     if !args.mode.posts_nothing()
         && !args.task_auto
         && !consent(
@@ -252,7 +255,11 @@ fn run_session(
     }
     win::init()?;
     let target = args.private.as_deref().map(win::find_target).transpose()?;
-    let backends = win::backends_with_inhibit(target, args.mode == Mode::Background, controls.inhibit.clone())?;
+    let (backends, compatible) =
+        win::backends_with_inhibit(target, args.mode == Mode::Background, controls.inhibit.clone())?;
+    emit(
+        json!({"type":"log", "message":if compatible { "屏幕采集：Windows 兼容采集（GDI）" } else { "屏幕采集：Windows 图形捕获（WGC）" }}),
+    )?;
     let monitor = Monitor::start()?;
     let mut hooks = RunHooks {
         target: target.unwrap_or(FAKE_TARGET),
@@ -398,9 +405,17 @@ impl DesktopFrames {
             return Ok(false);
         }
         if self.mode == Mode::Drive {
-            ensure_observable()?;
+            if let Err(error) = ensure_observable() {
+                if error.starts_with("interrupted: the window cannot be observed by the input hooks") {
+                    return self.retry_capture(error, "当前窗口权限或焦点暂时无法核验，等待稳定后重新观察");
+                }
+                return Err(error);
+            }
             if before.is_none() {
-                return Ok(false);
+                return self.retry_capture(
+                    "interrupted: Windows 前台窗口身份暂时无法核验".into(),
+                    "前台窗口正在切换，等待稳定后重新观察",
+                );
             }
         }
         let layout = if self.mode.posts_nothing() {
@@ -422,20 +437,7 @@ impl DesktopFrames {
                 // Never let a command use the old private screenshot while
                 // a window is changing. The next capture re-enumerates every
                 // bound window, with privacy and ownership checks intact.
-                self.windows.borrow_mut().clear();
-                self.layouts.clear();
-                if self.capture_retry.is_none() {
-                    self.capture_retry = Some((Instant::now(), error.clone()));
-                    emit(json!({"type":"log", "message":"目标窗口短暂无法抓取，正在重新观察画面"}))?;
-                }
-                if self
-                    .capture_retry
-                    .as_ref()
-                    .is_some_and(|(since, _)| since.elapsed() < WINDOW_CAPTURE_RETRY)
-                {
-                    return Ok(false);
-                }
-                return Err(error);
+                return self.retry_capture(error, "目标窗口短暂无法抓取，正在重新观察画面");
             }
             Err(error) => return Err(error),
         };
@@ -455,6 +457,23 @@ impl DesktopFrames {
         }
         Ok(sent)
     }
+
+    fn retry_capture(&mut self, error: String, message: &str) -> Result<bool, String> {
+        self.windows.borrow_mut().clear();
+        self.layouts.clear();
+        if self.capture_retry.is_none() {
+            emit(json!({"type":"log", "message":message}))?;
+        }
+        let (since, last_error) = self
+            .capture_retry
+            .get_or_insert_with(|| (Instant::now(), error.clone()));
+        *last_error = error;
+        if since.elapsed() < WINDOW_CAPTURE_RETRY {
+            Ok(false)
+        } else {
+            Err(last_error.clone())
+        }
+    }
 }
 
 /// 批准对应单个命令。快照同时校验顶层窗口和窗口所属进程的创建时间。
@@ -464,6 +483,7 @@ struct Destination {
     point: Option<PointDestination>,
     target: Option<Target>,
     frame_seq: Option<u32>,
+    panel_pid: Option<u32>,
 }
 
 struct PointDestination {
@@ -473,12 +493,17 @@ struct PointDestination {
 }
 
 /// 从抓帧时的 Z 顺序提取同一物理点的窗口栈，检测未抢占前台的覆盖窗口。
-fn point_stack(windows: &[RawWindow], (x, y): (f64, f64)) -> Vec<(isize, u32, [i32; 4])> {
+fn point_stack(windows: &[RawWindow], (x, y): (f64, f64), panel_pid: Option<u32>) -> Vec<(isize, u32, [i32; 4])> {
     windows
         .iter()
         .filter(|window| {
             let [left, top, right, bottom] = window.bounds.map(f64::from);
-            window.on_screen() && x >= left && x < right && y >= top && y < bottom
+            window.on_screen()
+                && !(Some(window.pid) == panel_pid && window.tool && window.click_through_overlay)
+                && x >= left
+                && x < right
+                && y >= top
+                && y < bottom
         })
         .map(|window| (window.hwnd, window.pid, window.bounds))
         .collect()
@@ -513,8 +538,12 @@ impl Destination {
                 let position = client
                     .map_point(frame_seq.ok_or("invalid_confirmation")?, target.x, target.y)
                     .ok_or("stale_target")?;
-                let stack = point_stack(frames.layouts.get(&seen).ok_or("stale_target")?, position);
-                if stack != point_stack(&raw_windows(), position) {
+                let stack = point_stack(
+                    frames.layouts.get(&seen).ok_or("stale_target")?,
+                    position,
+                    frames.panel_pid,
+                );
+                if stack != point_stack(&raw_windows(), position, frames.panel_pid) {
                     return Err("stale_target");
                 }
                 Some(PointDestination {
@@ -531,6 +560,7 @@ impl Destination {
             point,
             target,
             frame_seq: Some(seen),
+            panel_pid: frames.panel_pid,
         })
     }
 
@@ -539,7 +569,7 @@ impl Destination {
             && foreground_identity() == Some(self.foreground)
             && self.point.as_ref().is_none_or(|point| {
                 point_identity(point.position.0, point.position.1) == Some(point.window)
-                    && point_stack(&raw_windows(), point.position) == point.stack
+                    && point_stack(&raw_windows(), point.position, self.panel_pid) == point.stack
             })
     }
 
@@ -756,7 +786,7 @@ fn task_loop<T: Transport>(
             Some(BrainEvent::Say(say)) => emit(json!({"type":"reply", "message":say.text}))?,
             Some(BrainEvent::Error(error)) => {
                 emit(json!({"type":"error", "message":error.message}))?;
-                if matches!(error.code.as_str(), "missing_key" | "dry_run_only") {
+                if matches!(error.code.as_str(), "missing_key" | "dry_run_only" | "bad_task_event") {
                     return Err("Brain 未接受该任务".into());
                 }
             }
@@ -826,6 +856,30 @@ fn task_loop<T: Transport>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_stack_ignores_only_our_click_through_takeover_decorations() {
+        let make = |hwnd, pid, tool, click_through_overlay| RawWindow {
+            hwnd,
+            pid,
+            tool,
+            click_through_overlay,
+            visible: true,
+            bounds: [0, 0, 100, 100],
+            ..Default::default()
+        };
+        let windows = vec![
+            make(1, 10, true, true),
+            make(2, 12, true, true),
+            make(3, 10, true, false),
+            make(4, 11, false, false),
+        ];
+        let stack = point_stack(&windows, (50.0, 50.0), Some(10));
+        assert_eq!(
+            stack.iter().map(|(hwnd, _, _)| *hwnd).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
+    }
 
     #[test]
     fn only_transient_invalid_window_items_are_retried() {

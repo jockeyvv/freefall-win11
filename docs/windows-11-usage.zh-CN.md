@@ -1,6 +1,19 @@
-# Windows 11 使用与构建
+# Windows 10 / Windows 11 使用与构建
 
 当前用户 MSI 安装在 `%LOCALAPPDATA%\Programs\Freefall Desktop`，快捷方式和命令搜索路径写入当前用户。计算机级 MSI 安装在 `%ProgramFiles%\Freefall`，安装时需要管理员权限。两种安装包都包含图形客户端、Rust 执行器和 Python Brain。
+
+## Windows 10 兼容说明
+
+从 0.3.14 起，客户端以 .NET Framework 4.7.2 为基础运行时，并在任务日志中显示 Windows 内部版本号和实际采集方式。当前安装包为 x64。
+
+| Windows 版本 | 屏幕采集 | 接管提示 |
+| --- | --- | --- |
+| Win10 1607 / 1703 / 1709 | 全屏 GDI 兼容采集，需安装 .NET Framework 4.7.2 或更高版本 | 兼容边缘泛光、顶部提示和光标 |
+| Win10 1803 / 1809 LTSC 2019（17134 / 17763） | 全屏 GDI 兼容采集；系统自带 .NET Framework 4.7.2；限定应用需要升级系统 | 兼容边缘泛光、顶部提示和光标 |
+| Win10 1903 / 1909（18362 / 18363） | 图形捕获和限定应用；不支持 WGC 时使用全屏 GDI 兼容采集 | 兼容边缘泛光、顶部提示和光标 |
+| Win10 2004 / 21H2 LTSC 2021 / 22H2 及 Win11 | 图形捕获和限定应用；旧显卡硬件设备失败时尝试软件渲染；全屏可降级为 GDI | 优先排除捕获的边缘泛光、顶部提示和光标；排除失败则使用窄边缘兼容浮层 |
+
+兼容采集仅适用于已授权的全屏范围，要求解锁的交互桌面。窄边缘兼容浮层可能进入采集画面，但鼠标操作可正常穿透；若普通浮层也无法显示，则使用任务栏提示。兼容分支在 Windows 11 环境模拟及专项测试，具体 Win10 实机仍需确认。若出现输入钩子权限错误，请根据新日志所列的窗口进程、权限级别及 Windows 错误检查目标应用的运行权限。
 
 ## 准备任务
 
@@ -23,7 +36,7 @@
 
 选择 **沿用 Freefall 配置** 时，Brain 从用户配置及环境变量读取模型。以下命令使用 Windows PowerShell 启动客户端。
 
-选择 **OpenAI** 后，可填写模型 ID 和本次使用的密钥，点击 **测试 OpenAI 视觉**。确认后程序向 OpenAI 官方端点发送一张随机生成的纯色图片，并检查模型回复。此测试可能产生 API 费用，不采集桌面画面。0.3.4 起可以勾选 **记住密钥（当前 Windows 用户）**。执行测试或任务时，客户端使用 Windows DPAPI 将服务、模型、明确的 HTTPS 或回环端点及密钥加密保存到 `%LOCALAPPDATA%\Freefall Desktop\credential.dat`。重新打开客户端会恢复这些字段，升级安装也会保留此文件。切换服务或修改端点时会清除当前输入的密钥，选择已保存的服务可恢复相应配置。点击 **清除密钥缓存** 可删除缓存并清空密钥框。
+所有可选择的模型服务均支持 **测试图片识别连接**。点击后程序向当前服务发送一张随机生成的纯色图片并检查模型回复，可能产生 API 费用，不采集桌面画面。点击 **保存连接**，客户端使用 Windows DPAPI 将当前服务的模型、端点和密钥加密保存到 `%LOCALAPPDATA%\Freefall Desktop\credential.dat`。各服务独立保存；切换服务会恢复其编辑内容，修改地址会保留密钥。点击 **清除密钥缓存** 将清除当前服务的密钥，保留模型与地址。内部服务可以直接使用 HTTP 或 HTTPS，HTTPS 支持 Windows 已信任的企业证书及自定义 CA 文件设置。
 
 多步骤操作可调整 **任务时限（分钟）**，默认十分钟，范围 1–60 分钟。该时限同时应用于执行器与 Brain。Drive 的图形客户端默认允许最多 60 个规划回合（可通过 `FREEFALL_MAX_TURNS` 显式调整）。操作超时后会停止，期间也可以暂停或紧急停止。
 
@@ -86,12 +99,12 @@ $env:FREEFALL_PYTHON = (Resolve-Path .venv\Scripts\python.exe).Path
 
 ```powershell
 $Python313 = 'C:\Path\To\Python313\python.exe'
-pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.11
-& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.11-x64.msi
-pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.11 -CurrentUser
-& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.11-x64-user.msi
+pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.14
+& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.14-x64.msi
+pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.14 -CurrentUser
+& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.14-x64-user.msi
 ```
 
 构建脚本校验嵌入式 Python 的归档哈希、签名和依赖锁。安装包位于 `clients/windows/packaging/out/`，项目生成的 GUI、Rust 客户端与最终 MSI 未签名。在无现有 Freefall 安装的环境中，可运行 `clients/windows/packaging/check-msi.ps1 -Msi <安装包绝对路径>` 验证安装、开始菜单条目、内置 Brain 和卸载。验收当前用户版使用普通账户，验收计算机级版本需要管理员权限。
 
-旧安装包或暂存运行时被进程占用时，构建命令可增加 `-OutputSubdirectory release-0.3.11`，在 `out/release-0.3.11/` 内独立构建。
+旧安装包或暂存运行时被进程占用时，构建命令可增加 `-OutputSubdirectory release-0.3.14`，在 `out/release-0.3.14/` 内独立构建。

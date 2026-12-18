@@ -10,20 +10,26 @@ using System.Windows.Forms;
 
 namespace Freefall.Desktop
 {
-    // The indicator is a desktop decoration. It must never get focus, accept
-    // mouse input, enter the capture stream, or change the user's cursor scheme.
+    // These narrow, click-through decorations never activate or intercept
+    // application input. Use capture exclusion where the OS supports it.
     internal sealed class TakeoverIndicator : IDisposable
     {
         internal const string WindowTitle = "Freefall Agent 正在操作电脑";
+        internal const string EdgeTitle = "Freefall Agent 边缘泛光";
         private readonly List<IndicatorWindow> edges = new List<IndicatorWindow>();
         private readonly Timer timer = new Timer { Interval = 25 };
         private IndicatorWindow pointer;
         private Rectangle[] displays = new Rectangle[0];
         private int elapsedTicks;
         private Point lastPointer;
+        private NotifyIcon fallback;
+        private readonly bool forceCompatibility;
+        internal string LastFailure { get; private set; }
+        internal bool CompatibilityMode { get; private set; }
 
-        internal TakeoverIndicator()
+        internal TakeoverIndicator(bool forceCompatibility = false)
         {
+            this.forceCompatibility = forceCompatibility;
             timer.Tick += (sender, args) =>
             {
                 try
@@ -41,35 +47,116 @@ namespace Freefall.Desktop
                     }
                     MovePointer();
                 }
-                catch (Win32Exception) { Hide(); }
+                catch (Win32Exception error) { ShowFallback(error.Message); }
             };
         }
 
         internal bool Show()
         {
             if (timer.Enabled) return true;
+            if (fallback != null && fallback.Visible) return false;
+            var exclude = !forceCompatibility && SupportsCaptureExclusion();
             try
             {
-                displays = DisplayBounds();
-                foreach (var bounds in displays)
-                {
-                    var edge = new IndicatorWindow(WindowTitle, bounds);
-                    edges.Add(edge);
-                    using (var artwork = DrawScreen(bounds.Size, edge.Scale)) edge.Present(artwork);
-                }
-                lastPointer = Cursor.Position;
-                var pointerBounds = new Rectangle(lastPointer.X - 24, lastPointer.Y - 24, 64, 64);
-                pointer = new IndicatorWindow("Freefall Agent 光标", pointerBounds);
-                using (var artwork = DrawPointer()) pointer.Present(artwork);
-                elapsedTicks = 0;
-                timer.Start();
+                CreateDecorations(exclude);
                 return true;
             }
-            catch (Win32Exception)
+            catch (Exception error)
             {
+                if (!(error is Win32Exception || error is ExternalException)) throw;
+                var reason = error.Message;
+                // Older WGC releases and some Win10 DWM drivers reject
+                // display affinity on layered windows. The four narrow strips
+                // and compact banner can still be displayed without it.
                 Hide();
+                if (exclude)
+                {
+                    try { CreateDecorations(false); return true; }
+                    catch (Exception fallbackError)
+                    {
+                        if (!(fallbackError is Win32Exception || fallbackError is ExternalException)) throw;
+                        reason = fallbackError.Message;
+                    }
+                }
+                ShowFallback(reason);
                 return false;
             }
+        }
+
+        private void CreateDecorations(bool exclude)
+        {
+            CompatibilityMode = !exclude;
+            displays = DisplayBounds();
+            foreach (var bounds in displays)
+            {
+                var scale = ScreenScale(bounds);
+                var thickness = Math.Min(Math.Min(bounds.Width, bounds.Height) / 3, Math.Max(16, (int)(32 * scale)));
+                var strips = new[] {
+                    new Rectangle(0, 0, bounds.Width, thickness),
+                    new Rectangle(0, bounds.Height - thickness, bounds.Width, thickness),
+                    new Rectangle(0, thickness, thickness, bounds.Height - 2 * thickness),
+                    new Rectangle(bounds.Width - thickness, thickness, thickness, bounds.Height - 2 * thickness)
+                };
+                foreach (var strip in strips)
+                {
+                    using (var pixels = DrawGlow(bounds.Size, strip, thickness))
+                    {
+                        var destination = new Rectangle(bounds.X + strip.X, bounds.Y + strip.Y, strip.Width, strip.Height);
+                        var edge = new IndicatorWindow(EdgeTitle, destination);
+                        edges.Add(edge);
+                        edge.Present(pixels, exclude);
+                    }
+                }
+                using (var artwork = DrawBanner(scale))
+                {
+                    var position = new Rectangle(bounds.X + (bounds.Width - artwork.Width) / 2, bounds.Y + (int)(10 * scale), artwork.Width, artwork.Height);
+                    var banner = new IndicatorWindow(WindowTitle, position);
+                    edges.Add(banner);
+                    banner.Present(artwork, exclude);
+                }
+            }
+            lastPointer = Cursor.Position;
+            pointer = new IndicatorWindow("Freefall Agent 光标", new Rectangle(lastPointer.X - 24, lastPointer.Y - 24, 64, 64));
+            using (var artwork = DrawPointer()) pointer.Present(artwork, exclude);
+            elapsedTicks = 0;
+            timer.Start();
+        }
+
+        private static float ScreenScale(Rectangle bounds)
+        {
+            try
+            {
+                uint x, y;
+                var monitor = MonitorFromPoint(bounds.Location, 2);
+                if (GetDpiForMonitor(monitor, 0, out x, out y) == 0) return Math.Max(1f, x / 96f);
+            }
+            catch (EntryPointNotFoundException) { }
+            return 1f;
+        }
+
+        [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Point point, uint flags);
+        [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+
+        private static bool SupportsCaptureExclusion()
+        {
+            return SupportsCaptureExclusion(Program.WindowsBuildNumber());
+        }
+
+        internal static bool SupportsCaptureExclusion(string buildNumber)
+        {
+            int build;
+            return int.TryParse(buildNumber, out build) && build >= 19041;
+        }
+
+        private void ShowFallback(string reason)
+        {
+            Hide();
+            LastFailure = reason;
+            // A taskbar notification-area indicator is compatible with old
+            // Win10 and cannot cover the application being controlled.
+            if (fallback == null) fallback = new NotifyIcon { Icon = SystemIcons.Information,
+                Text = "Freefall Agent 正在操作电脑 · 连按两次 Esc 停止任务" };
+            fallback.Visible = true;
         }
 
         internal void Hide()
@@ -78,9 +165,10 @@ namespace Freefall.Desktop
             if (pointer != null) { pointer.Dispose(); pointer = null; }
             foreach (var edge in edges) edge.Dispose();
             edges.Clear();
+            if (fallback != null) fallback.Visible = false;
         }
 
-        public void Dispose() { Hide(); timer.Dispose(); }
+        public void Dispose() { Hide(); timer.Dispose(); if (fallback != null) fallback.Dispose(); }
 
         private static Rectangle[] DisplayBounds()
         {
@@ -95,13 +183,13 @@ namespace Freefall.Desktop
             lastPointer = point;
         }
 
-        private static Bitmap DrawScreen(Size size, float scale)
+        private static Bitmap DrawGlow(Size size, Rectangle strip, int glow)
         {
-            var image = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
+            var image = new Bitmap(strip.Width, strip.Height, PixelFormat.Format32bppPArgb);
             using (var g = Graphics.FromImage(image))
             {
                 g.SmoothingMode = SmoothingMode.AntiAlias;
-                var glow = Math.Max(16, (int)(32 * scale));
+                g.TranslateTransform(-strip.X, -strip.Y);
                 for (var i = glow - 1; i >= 0; i--)
                 {
                     var strength = 1f - (float)i / glow;
@@ -111,8 +199,16 @@ namespace Freefall.Desktop
                         Color.FromArgb(alpha, 114, 90, 242), 35f))
                     using (var pen = new Pen(gradient, 1.2f)) g.DrawRectangle(pen, bounds.X, bounds.Y, bounds.Width, bounds.Height);
                 }
+            }
+            return image;
+        }
 
-                // Keep the status compact and readable on both light and dark desktops.
+        private static Bitmap DrawBanner(float scale)
+        {
+            var image = new Bitmap((int)(370 * scale), (int)(48 * scale), PixelFormat.Format32bppPArgb);
+            using (var g = Graphics.FromImage(image))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
                 using (var font = new Font("Microsoft YaHei UI", 14 * scale, FontStyle.Regular, GraphicsUnit.Pixel))
                 using (var emphasis = new Font(font, FontStyle.Bold))
                 using (var text = new SolidBrush(Color.White))
@@ -125,7 +221,7 @@ namespace Freefall.Desktop
                     var hintWidth = g.MeasureString(instruction, font).Width;
                     var width = 62 * scale + labelWidth + hintWidth;
                     var height = 38 * scale;
-                    var pill = new RectangleF((size.Width - width) / 2, 13 * scale, width, height);
+                    var pill = new RectangleF((image.Width - width) / 2, 3 * scale, width, height);
                     using (var shadow = DesktopTheme.Rounded(new RectangleF(pill.X, pill.Y + 3 * scale, width, height), height / 2))
                     using (var shadowBrush = new SolidBrush(Color.FromArgb(50, 16, 35, 70))) g.FillPath(shadowBrush, shadow);
                     using (var shape = DesktopTheme.Rounded(pill, height / 2))
@@ -181,19 +277,9 @@ namespace Freefall.Desktop
                 this.bounds = bounds;
                 CreateHandle(new CreateParams { Caption = title, Style = Popup, ExStyle = OverlayStyles,
                     X = bounds.X, Y = bounds.Y, Width = bounds.Width, Height = bounds.Height });
-                // Windows 11 removes this entire window from WGC monitor capture.
-                // If exclusion is unavailable, don't display a decoration in the agent's frame.
-                if (!SetWindowDisplayAffinity(Handle, ExcludeFromCapture))
-                {
-                    var error = new Win32Exception();
-                    DestroyHandle();
-                    throw error;
-                }
             }
 
-            internal float Scale { get { return Math.Max(1f, GetDpiForWindow(Handle) / 96f); } }
-
-            internal void Present(Bitmap image)
+            internal void Present(Bitmap image, bool exclude)
             {
                 var screenDc = GetDC(IntPtr.Zero);
                 if (screenDc == IntPtr.Zero) throw new Win32Exception();
@@ -212,6 +298,13 @@ namespace Freefall.Desktop
                     var source = Point.Empty;
                     var blend = new Blend { Op = 0, Alpha = 255, Format = 1 };
                     if (!UpdateLayeredWindow(Handle, screenDc, ref destination, ref size, memoryDc, ref source, 0, ref blend, 2))
+                        throw new Win32Exception();
+                    // On some Windows 10 versions the layered bitmap has to
+                    // exist before DWM can apply the exclusion. Verify it
+                    // while the window is still hidden, then show the window.
+                    uint affinity;
+                    if (exclude && (!SetWindowDisplayAffinity(Handle, ExcludeFromCapture) ||
+                        !GetWindowDisplayAffinity(Handle, out affinity) || affinity != ExcludeFromCapture))
                         throw new Win32Exception();
                     if (!SetWindowPos(Handle, Topmost, bounds.X, bounds.Y, bounds.Width, bounds.Height, 0x0010 | 0x0040))
                         throw new Win32Exception();
@@ -242,7 +335,7 @@ namespace Freefall.Desktop
             [StructLayout(LayoutKind.Sequential, Pack = 1)]
             private struct Blend { internal byte Op, Flags, Alpha, Format; }
             [DllImport("user32.dll", SetLastError = true)] private static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
-            [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
+            [DllImport("user32.dll", SetLastError = true)] private static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
             [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr GetDC(IntPtr window);
             [DllImport("user32.dll")] private static extern int ReleaseDC(IntPtr window, IntPtr dc);
             [DllImport("gdi32.dll", SetLastError = true)] private static extern IntPtr CreateCompatibleDC(IntPtr dc);

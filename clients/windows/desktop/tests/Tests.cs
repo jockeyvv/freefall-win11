@@ -19,11 +19,24 @@ namespace Freefall.Desktop
 
         private const string ChineseTask = "记事本：你好 🌏\n保留引号\"和反斜杠\\";
 
+        [STAThread]
         private static void Main(string[] args)
         {
             if (args.Length != 0)
             {
                 if (args[0] == "--test-window") Application.Run(new Form { Text = "Freefall 工作窗口验收夹具" });
+                else if (args[0] == "--test-compatible-indicator")
+                {
+                    using (var indicator = new TakeoverIndicator(true))
+                    using (var window = new Form { Text = "Freefall 旧版 Windows 接管提示验收夹具" })
+                    {
+                        window.Shown += (sender, eventArgs) =>
+                        {
+                            if (!indicator.Show() || !indicator.CompatibilityMode) { Environment.ExitCode = 1; window.Close(); }
+                        };
+                        Application.Run(window);
+                    }
+                }
                 else if (args[0] == "--verify-conversations") VerifySmokeConversations(args[1]);
                 else if (Environment.GetEnvironmentVariable("FREEFALL_DESKTOP_SMOKE") == "1") RunSmokeFixture(args);
                 else RunFixture(args);
@@ -33,8 +46,13 @@ namespace Freefall.Desktop
             var encoded = DesktopProtocol.Encode("task", "text", ChineseTask);
             var decoded = DesktopProtocol.Decode(encoded);
             Check(decoded.Type == "task" && decoded.Get("text") == ChineseTask, "中文任务经过 JSON 往返后内容一致");
+            Check(!TakeoverIndicator.SupportsCaptureExclusion("17763") && !TakeoverIndicator.SupportsCaptureExclusion("18362") &&
+                !TakeoverIndicator.SupportsCaptureExclusion("18363") && TakeoverIndicator.SupportsCaptureExclusion("19041") &&
+                TakeoverIndicator.SupportsCaptureExclusion("19045") && TakeoverIndicator.SupportsCaptureExclusion("26100") &&
+                !TakeoverIndicator.SupportsCaptureExclusion(null), "按 Win10 版本选择捕获排除或兼容泛光模式");
 
             VerifyCredentialCache();
+            VerifyConnectionSettings();
             VerifyConversations();
 
             var confirm = DesktopProtocol.Decode("{\"type\":\"confirm\",\"id\":\"cmd-7\",\"message\":\"发送？\",\"countdown_s\":2.5}");
@@ -57,10 +75,10 @@ namespace Freefall.Desktop
             var arg = DesktopProtocol.QuoteArgument("C:\\含空格 路径\\带\"引号\\");
             Check(arg == "\"C:\\含空格 路径\\带\\\"引号\\\\\"", "进程参数能正确处理空格、双引号和尾部反斜杠");
             string spec;
-            var configured = new MainForm.Provider("沿用 Freefall 配置", null, null);
+            var configured = new MainForm.Provider("沿用 Freefall 配置", null, null, null);
             Check(configured.TrySpec("", out spec) && spec == null && !configured.AllowsEndpoint,
                 "沿用配置时不生成覆盖参数");
-            var openai = new MainForm.Provider("OpenAI", "openai", "OPENAI_API_KEY");
+            var openai = new MainForm.Provider("OpenAI", "openai", "OPENAI_API_KEY", "https://api.openai.com/v1");
             Check(!openai.TrySpec("", out spec) && openai.TrySpec("gpt-4o", out spec) && spec == "openai:gpt-4o" && openai.AllowsEndpoint,
                 "OpenAI API 保持模型 ID 必填和可配置端点的行为");
             VerifyRealPipe();
@@ -75,20 +93,113 @@ namespace Freefall.Desktop
             const string testKey = "synthetic-secret-for-dpapi-test";
             try
             {
-                Check(cache.Load() == null, "首次启动没有密钥缓存时正常返回");
-                cache.Save(new CachedCredential("openai", "gpt-4o", endpoint, testKey));
+                Check(cache.Load().Profiles.Count == 0, "首次启动没有连接缓存时正常返回");
+                // Version 2 used one extra HTTP authorization bit per connection.
+                // Upgrades must preserve existing model and credential data.
+                Directory.CreateDirectory(directory);
+                using (var stream = new MemoryStream())
+                {
+                    using (var writer = new BinaryWriter(stream, Encoding.UTF8, true))
+                    {
+                        writer.Write(2); writer.Write("openai-compatible"); writer.Write(1);
+                        writer.Write("openai-compatible"); writer.Write("previous-model");
+                        writer.Write("http://example.invalid/v1"); writer.Write(testKey); writer.Write(true);
+                    }
+                    var old = stream.ToArray();
+                    var encrypted = System.Security.Cryptography.ProtectedData.Protect(old,
+                        Encoding.UTF8.GetBytes("Freefall.Desktop.CredentialCache.v1"), System.Security.Cryptography.DataProtectionScope.CurrentUser);
+                    File.WriteAllBytes(path, encrypted);
+                    Array.Clear(old, 0, old.Length);
+                }
+                Check(cache.Load().Profiles["openai-compatible"].Key == testKey && cache.Load().ActiveProvider == "openai-compatible",
+                    "迁移旧版 HTTP 连接缓存，保留模型与加密密钥");
+                var settings = new ConnectionSettings { ActiveProvider = "openai-compatible" };
+                settings.Profiles.Add("openai", new CachedCredential("openai", "gpt-4o", endpoint, testKey));
+                settings.Profiles.Add("openai-compatible", new CachedCredential("openai-compatible", "test-model", "http://example.invalid/v1", "other-secret-key"));
+                cache.Save(settings);
                 var raw = Encoding.UTF8.GetString(File.ReadAllBytes(path));
                 Check(!raw.Contains(testKey) && !raw.Contains(endpoint), "缓存文件中没有明文密钥或端点");
-                var resumed = new CredentialCache(path).Load();
+                var loaded = new CredentialCache(path).Load();
+                var resumed = loaded.Profiles["openai"];
                 Check(resumed.Provider == "openai" && resumed.Model == "gpt-4o" && resumed.Endpoint == endpoint && resumed.Key == testKey,
                     "新启动实例可解密并恢复同一用户的配置");
-                cache.Save(new CachedCredential("openai", "new-model", endpoint, "new-synthetic-key"));
-                Check(cache.Load().Key == "new-synthetic-key" && cache.Load().Model == "new-model", "新密钥可替换已有缓存");
-                Check(!CredentialCache.CanRemember("") && !CredentialCache.CanRemember("http://example.com/v1") &&
-                    !CredentialCache.CanRemember("https://user:password@example.com/v1") && CredentialCache.CanRemember("http://127.0.0.1:8080/v1"),
-                    "缓存绑定明确的 HTTPS 或回环端点");
+                Check(loaded.ActiveProvider == "openai-compatible" && loaded.Profiles["openai-compatible"].Endpoint == "http://example.invalid/v1" &&
+                    loaded.Profiles["openai-compatible"].Key == "other-secret-key", "多个服务独立保存并恢复 HTTP 地址和密钥");
+                loaded.Profiles["openai"] = new CachedCredential("openai", "new-model", endpoint, "new-synthetic-key");
+                cache.Save(loaded);
+                Check(cache.Load().Profiles["openai"].Key == "new-synthetic-key" && cache.Load().Profiles["openai"].Model == "new-model", "新密钥可替换已有缓存");
+                Check(!CredentialCache.IsValidEndpoint("") && CredentialCache.IsValidEndpoint("http://example.com/v1") &&
+                    !CredentialCache.IsValidEndpoint("https://user:password@example.com/v1") &&
+                    CredentialCache.IsValidEndpoint("http://127.0.0.1:8080/v1"), "支持明确的远程与本机 HTTP 地址");
+                loaded.Profiles["openai"] = new CachedCredential("openai", "new-model", endpoint, string.Empty);
+                cache.Save(loaded);
+                Check(cache.Load().Profiles["openai"].Key == string.Empty && cache.Load().Profiles["openai"].Model == "new-model" &&
+                    cache.Load().Profiles["openai-compatible"].Key == "other-secret-key", "清除一个服务的密钥仍保留其他连接信息");
                 cache.Clear();
-                Check(cache.Load() == null, "清除后重启实例无法读取已移除的缓存");
+                Check(cache.Load().Profiles.Count == 0, "清除后重启实例无法读取已移除的缓存");
+            }
+            finally
+            {
+                cache.Clear();
+                if (Directory.Exists(directory)) Directory.Delete(directory);
+            }
+        }
+
+        private static T ControlField<T>(MainForm form, string name) where T : class
+        {
+            return (T)typeof(MainForm).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic).GetValue(form);
+        }
+
+        private static void InvokeSettingsAction(MainForm form, string name)
+        {
+            typeof(MainForm).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic).Invoke(form, null);
+        }
+
+        private static void VerifyConnectionSettings()
+        {
+            var directory = Path.Combine(Path.GetTempPath(), "freefall-settings-test-" + Guid.NewGuid().ToString("N"));
+            var cache = new CredentialCache(Path.Combine(directory, "credential.dat"));
+            var store = new ConversationStore(Path.Combine(directory, "conversations"));
+            try
+            {
+                using (var form = new MainForm(cache, store))
+                {
+                    var vendor = ControlField<ComboBox>(form, "provider");
+                    var model = ControlField<TextBox>(form, "model");
+                    var endpoint = ControlField<TextBox>(form, "endpoint");
+                    var key = ControlField<TextBox>(form, "apiKey");
+                    var test = ControlField<Button>(form, "check");
+                    vendor.SelectedIndex = 6;
+                    model.Text = "vision-test";
+                    endpoint.Text = "http://gateway.invalid/v1";
+                    key.Text = "test-key-1";
+                    vendor.SelectedIndex = 1;
+                    model.Text = "other-model";
+                    key.Text = "test-key-2";
+                    vendor.SelectedIndex = 6;
+                    Check(model.Text == "vision-test" && endpoint.Text == "http://gateway.invalid/v1" && key.Text == "test-key-1",
+                        "切换服务恢复各自未保存的模型、端点和密钥");
+                    endpoint.Text = "https://another.invalid/v1";
+                    Check(key.Text == "test-key-1", "修改服务端点保留密钥");
+                    endpoint.Text = "http://gateway.invalid/v1";
+                    InvokeSettingsAction(form, "SaveConnection");
+                    Check(cache.Load().Profiles["openai-compatible"].Key == "test-key-1", "点击保存连接同时加密写入模型、端点和密钥");
+                    vendor.SelectedIndex = 1;
+                    Check(model.Text == "other-model" && key.Text == "test-key-2" && test.Enabled, "其他服务保留编辑内容并支持视觉测试");
+                    InvokeSettingsAction(form, "SaveConnection");
+                    InvokeSettingsAction(form, "ClearCachedCredential");
+                    Check(key.Text == string.Empty && model.Text == "other-model" && endpoint.Text == "https://api.openai.com/v1" &&
+                        cache.Load().Profiles["openai-compatible"].Key == "test-key-1", "显式清除密钥只影响当前服务");
+                    vendor.SelectedIndex = 6;
+                    InvokeSettingsAction(form, "SaveConnection");
+                }
+                using (var restarted = new MainForm(cache, store))
+                {
+                    Check(ControlField<ComboBox>(restarted, "provider").SelectedIndex == 6 &&
+                        ControlField<TextBox>(restarted, "model").Text == "vision-test" &&
+                        ControlField<TextBox>(restarted, "apiKey").Text == "test-key-1" &&
+                        ControlField<TextBox>(restarted, "endpoint").Text == "http://gateway.invalid/v1", "重开应用恢复最后保存的 HTTP 连接");
+                }
             }
             finally
             {

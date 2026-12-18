@@ -36,6 +36,8 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     # variable: a key meant for another OpenAI-compatible server never goes
     # to Ollama's address ([keys] ollama = "NAME" picks another variable).
     "ollama": ["OLLAMA_API_KEY"],
+    "lmstudio": ["LMSTUDIO_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
+    "vllm": ["VLLM_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
     "deepgram": ["DEEPGRAM_API_KEY"],
     "typesafe": ["TYPESAFE_API_KEY"],
     "dashscope": ["DASHSCOPE_API_KEY"],
@@ -151,13 +153,16 @@ def ws_proxy(url: str) -> bool | None:
     return None if _is_loopback(urlsplit(url).hostname) else True
 
 
-def check_base_url(vendor: str, url: str) -> None:
-    """Raise ValueError for a provider URL that would leak keys or screenshots.
+def websocket_base_url(url: str) -> str:
+    """Map a configured HTTP(S) base URL to the corresponding socket scheme."""
+    scheme, sep, rest = url.partition("://")
+    if sep and scheme in ("http", "https"):
+        return ("ws" if scheme == "http" else "wss") + sep + rest
+    return url
 
-    Keys and frames go to this URL. Credentials in the URL end up in logs, and
-    cleartext http to another host sends both over the network unencrypted.
-    The error never echoes the URL, which may hold a credential.
-    """
+
+def check_base_url(vendor: str, url: str) -> None:
+    """Validate a configured HTTP(S) provider URL without echoing credentials."""
     try:
         parts = urlsplit(url)
         host = parts.hostname
@@ -168,12 +173,6 @@ def check_base_url(vendor: str, url: str) -> None:
         raise ValueError(f"base URL for {vendor!r} must not contain credentials")
     if parts.scheme not in ("http", "https") or not host:
         raise ValueError(f"base URL for {vendor!r} must be an http:// or https:// URL")
-    cleartext_ok = os.environ.get("FREEFALL_ALLOW_CLEARTEXT_BASE_URL") == "1"
-    if parts.scheme == "http" and not _is_loopback(host) and not cleartext_ok:
-        raise ValueError(
-            f"base URL for {vendor!r} uses cleartext http:// to {host!r}, which would send keys and screenshots "
-            "unencrypted; use https://, an SSH tunnel to a local port, or set FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1"
-        )
 
 
 # Turn limits when the user has not set max_turns. Drive tasks often need
@@ -248,7 +247,7 @@ class Config:
     # crop, so these are crop-relative): refuse any frame lit outside this box
     # (privacy.check). For benches and tests against one fixture app.
     pointer_guard_box: str = ""
-    # ws:// to a host that is not this Mac is refused unless this is set.
+    # Legacy configuration field retained for existing installations.
     dexter_allow_cleartext: bool = False
 
     # voice
@@ -309,6 +308,8 @@ class Config:
 
     # ---- secrets (never stored, read from env at call time) ----
     def api_key(self, vendor: str) -> str | None:
+        if os.environ.get("FREEFALL_DESKTOP_KEY_VENDOR") == vendor:
+            return os.environ.get("FREEFALL_DESKTOP_API_KEY") or None
         for name in self.key_envs.get(vendor, []):
             value = os.environ.get(name)
             if value:
@@ -317,6 +318,8 @@ class Config:
 
     def api_key_source(self, vendor: str) -> str | None:
         """Name of the env var that supplies the key (never the value)."""
+        if os.environ.get("FREEFALL_DESKTOP_KEY_VENDOR") == vendor:
+            return "FREEFALL_DESKTOP_API_KEY" if os.environ.get("FREEFALL_DESKTOP_API_KEY") else None
         for name in self.key_envs.get(vendor, []):
             if os.environ.get(name):
                 return name

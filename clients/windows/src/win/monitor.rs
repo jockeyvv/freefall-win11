@@ -44,11 +44,11 @@ fn now() -> f64 {
 }
 
 /// 读取进程令牌的完整性级别。缓冲区必须保持有效，内部 SID 指针只在读取期使用。
-fn token_integrity(process: HANDLE) -> Option<u32> {
+fn token_integrity(process: HANDLE) -> Result<u32, String> {
     // 安全性：句柄由 OpenProcessToken 创建并关闭一次，缓冲区按令牌结构对齐。
     unsafe {
         let mut token = HANDLE::default();
-        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).map_err(|e| format!("OpenProcessToken: {e}"))?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut len);
         let mut buffer = vec![0u64; (len as usize).div_ceil(size_of::<u64>())];
@@ -60,13 +60,17 @@ fn token_integrity(process: HANDLE) -> Option<u32> {
             &mut len,
         );
         let _ = CloseHandle(token);
-        read.ok()?;
+        read.map_err(|e| format!("GetTokenInformation: {e}"))?;
         if (len as usize) < size_of::<TOKEN_MANDATORY_LABEL>() {
-            return None;
+            return Err("invalid integrity token".into());
         }
         let sid = (*buffer.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        if sid.0.is_null() {
+            return Err("missing integrity SID".into());
+        }
         let count = *GetSidSubAuthorityCount(sid);
-        Some(*GetSidSubAuthority(sid, u32::from(count).checked_sub(1)?))
+        let index = u32::from(count).checked_sub(1).ok_or("invalid integrity SID")?;
+        Ok(*GetSidSubAuthority(sid, index))
     }
 }
 
@@ -103,7 +107,15 @@ pub fn ensure_observable() -> Result<(), String> {
         return Err("interrupted: the Windows session is locked, disconnected, or unobservable".into());
     }
     // 安全性：GetThreadDesktop 返回借用句柄，用有效 BOOL 缓冲读取 UOI_IO。
-    let interactive = unsafe {
+    if !input_desktop_active() {
+        return Err("interrupted: Windows has switched to another input desktop".into());
+    }
+    // 安全性：只读取当前前台窗口。
+    ensure_window_observable(unsafe { GetForegroundWindow() })
+}
+
+pub(crate) fn input_desktop_active() -> bool {
+    unsafe {
         let desktop = GetThreadDesktop(GetCurrentThreadId());
         let mut receives_input = BOOL(0);
         desktop.is_ok_and(|desktop| {
@@ -117,39 +129,50 @@ pub fn ensure_observable() -> Result<(), String> {
             .is_ok()
                 && receives_input.as_bool()
         })
-    };
-    if !interactive {
-        return Err("interrupted: Windows has switched to another input desktop".into());
     }
-    // 安全性：只读取当前前台窗口。
-    ensure_window_observable(unsafe { GetForegroundWindow() })
 }
 
 /// 也校验光标位置下的窗口。高权限窗口可能位于鼠标下，而当前前台仍是普通窗口。
 pub fn ensure_window_observable(window: HWND) -> Result<(), String> {
+    const PREFIX: &str = "interrupted: the window cannot be observed by the input hooks";
     let pid = super::probe::pid_of(window);
+    if pid == 0 {
+        return Err(format!("{PREFIX}（前台窗口暂时不存在，正在切换应用）"));
+    }
     // 安全性：按 PID 读取令牌并关闭临时句柄，不调整任何权限。
-    let observable = unsafe {
-        let ours = token_integrity(GetCurrentProcess());
+    let (ours, theirs) = unsafe {
+        let ours = token_integrity(GetCurrentProcess())
+            .map_err(|error| format!("{PREFIX}（无法读取 Freefall 进程完整性：{error}）"))?;
         let theirs = if pid == GetCurrentProcessId() {
-            ours
-        } else if pid == 0 {
-            None
+            Ok(ours)
         } else {
             OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-                .ok()
+                .map_err(|e| format!("OpenProcess: {e}"))
                 .and_then(|process| {
                     let integrity = token_integrity(process);
                     let _ = CloseHandle(process);
                     integrity
                 })
         };
-        hooks::observes_foreground(ours, theirs)
+        (ours, theirs)
     };
-    if !observable {
-        return Err("interrupted: the window cannot be observed by the input hooks".into());
+    if super::probe::pid_of(window) != pid {
+        return Err(format!("{PREFIX}（窗口所属进程已变化）"));
     }
-    Ok(())
+    if hooks::observes_foreground(Some(ours), theirs.as_ref().ok().copied()) {
+        return Ok(());
+    }
+    let app = super::probe::image_path(pid)
+        .and_then(|path| {
+            std::path::Path::new(&path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| super::probe::class_name(window));
+    let theirs = theirs.map_err(|error| format!("{PREFIX}（{app}, PID {pid}：无法核验目标权限：{error}）"))?;
+    Err(format!(
+        "{PREFIX}（{app}, PID {pid}：目标完整性级别 {theirs:#x} 高于 Freefall {ours:#x}。请以相同普通用户权限打开目标应用）"
+    ))
 }
 
 /// Key or button presses and scrolls by the user (not the agent's own

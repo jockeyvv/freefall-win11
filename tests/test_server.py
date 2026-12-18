@@ -503,6 +503,23 @@ def test_malformed_media_does_not_end_session():
     asyncio.run(run())
 
 
+def test_owned_windows_desktop_identifies_rejected_task_and_frame_events():
+    async def run():
+        async with client(platform="windows", capabilities=["desktop.pause"]) as (ws, _):
+            await ws.send(b"bad")
+            frame_error = await until(ws, "error", code="bad_event")
+            assert frame_error["message"].startswith("media.frame:")
+            await send(ws, "input.text.append", text="")
+            task_error = await until(ws, "error", code="bad_task_event")
+            assert task_error["message"] == "input.text.append: ValueError: empty task"
+        async with client(platform="windows", capabilities=["desktop.pause"], owner_token=None) as (ws, _):
+            await send(ws, "input.text.append", text="")
+            error = await until(ws, "error", code="bad_event")
+            assert error["message"] == "Invalid event or busy session"
+
+    asyncio.run(run())
+
+
 def test_inspect_overlay_and_say():
     async def run():
         async with client() as (ws, s):

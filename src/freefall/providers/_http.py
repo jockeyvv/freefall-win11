@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import ssl
+import sys
 from typing import Any, AsyncIterator
 
+import certifi
 import httpx
 
 from ..config import _is_loopback
@@ -32,6 +36,22 @@ def timeout_for(url: str) -> httpx.Timeout:
 
 USER_AGENT = "freefall/0.1"
 
+
+def tls_context(trust_env: bool = True) -> ssl.SSLContext:
+    """Use the public CA bundle and Windows' trusted enterprise CA stores.
+
+    Respect explicitly supplied CA files/directories, as httpx does. The
+    Windows root store also contains certificates distributed by the user's IT.
+    """
+    if trust_env and os.environ.get("SSL_CERT_FILE"):
+        return ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+    if trust_env and os.environ.get("SSL_CERT_DIR"):
+        return ssl.create_default_context(capath=os.environ["SSL_CERT_DIR"])
+    context = ssl.create_default_context(cafile=certifi.where())
+    if sys.platform == "win32":
+        context.load_default_certs()
+    return context
+
 # base URL -> (event loop, pooled client). An httpx.AsyncClient belongs to
 # the loop that first used it (its pool holds loop-owned sockets and locks),
 # so a client from a finished loop must never be handed to the next one: the
@@ -51,10 +71,12 @@ def client(base_url: str = "") -> httpx.AsyncClient:
     entry = _clients.get(base_url)
     if entry is None or entry[0] is not loop or entry[1].is_closed:
         # Match doctor: a local model should not require NO_PROXY to be reachable.
+        trust_env = not _is_loopback(httpx.URL(base_url).host)
         c = httpx.AsyncClient(
             timeout=timeout_for(base_url),
             headers={"user-agent": USER_AGENT},
-            trust_env=not _is_loopback(httpx.URL(base_url).host),
+            trust_env=trust_env,
+            verify=tls_context(trust_env),
         )
         _clients[base_url] = (loop, c)
     else:

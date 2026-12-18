@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import sys
+import types
 import unicodedata
 from functools import lru_cache
 from pathlib import Path
@@ -218,10 +219,14 @@ def test_element_tables_and_stores_are_the_same():
         assert _jsonable(got) == case["out"], case["in"]
 
 
-def test_event_plans_and_mappings_are_the_same():
+def test_event_plans_and_mappings_are_the_same(monkeypatch):
     from freefall.act import events
     from freefall.act.mapping import Mapping
 
+    host(monkeypatch, False)
+    # The shared fixture's descriptions use the Quartz key codes. Native
+    # Windows descriptions intentionally report virtual-key codes instead.
+    monkeypatch.setattr(events, "sys", types.SimpleNamespace(platform="darwin"))
     act = fixture()["act"]
     assert len(act["plans"]) >= 40
     fields = ("kind", "x", "y", "button", "click_state", "keycode", "key", "flags", "text", "dx", "dy", "ms")

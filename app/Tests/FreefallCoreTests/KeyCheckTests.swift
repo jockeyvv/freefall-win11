@@ -72,15 +72,13 @@ import Testing
 
     @Test func aBaseURLTheBrainWouldRefuseNeverGetsTheKey() async {
         var sent = 0
-        for base in ["http://gateway.example/v1", "https://user:pw" + at + "gateway.example/v1", "ftp://gateway.example", "not a url"] {
+        for base in ["https://user:pw" + at + "gateway.example/v1", "ftp://gateway.example", "not a url"] {
             let v = await KeyCheck.check(provider: "OpenAI", key: "k", baseURL: base) { _ in sent += 1; return 200 }
             #expect(v == .notVerified, "\(base)")
             #expect(v.saves)  // setup can finish
         }
         #expect(sent == 0)
-        // Cleartext allowed on purpose (FREEFALL_ALLOW_CLEARTEXT_BASE_URL=1): checked there.
-        let v = await KeyCheck.check(provider: "OpenAI", key: "k", baseURL: "http://gateway.example/v1",
-                                     allowCleartext: true) { _ in sent += 1; return 200 }
+        let v = await KeyCheck.check(provider: "OpenAI", key: "k", baseURL: "http://gateway.example/v1") { _ in sent += 1; return 200 }
         #expect(v == .valid && sent == 1)
     }
 
@@ -88,7 +86,7 @@ import Testing
         #expect(KeyCheck.brainAllows(baseURL: "https://gw.example/v1"))
         #expect(KeyCheck.brainAllows(baseURL: "http://localhost:4000/v1"))
         #expect(KeyCheck.brainAllows(baseURL: "http://[::1]:4000"))
-        #expect(!KeyCheck.brainAllows(baseURL: "http://10.0.0.2:4000"))
+        #expect(KeyCheck.brainAllows(baseURL: "http://10.0.0.2:4000"))
         #expect(!KeyCheck.brainAllows(baseURL: "https://a:b" + at + "gw.example"))
         #expect(!KeyCheck.brainAllows(baseURL: "https://"))
         #expect(KeyCheck.vendor(provider: "OpenRouter") == "openrouter")
