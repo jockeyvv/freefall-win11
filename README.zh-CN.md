@@ -1,0 +1,30 @@
+# Freefall Win11
+
+**开源 Windows 11 桌面操作 Agent**
+
+[English](README.md) · [使用与构建说明](docs/windows-11-usage.zh-CN.md) · [版本与验证记录](docs/windows-11-validation.zh-CN.md) · [MIT 许可证](LICENSE)
+
+当前 Windows 版本为 **0.3.8**。
+
+用自然语言描述任务，Agent 通过视觉模型观察 Windows 桌面，并使用鼠标、键盘与系统接口自动操作应用，核对任务结果。
+
+## 主要功能
+
+- 原生 Windows 11 图形客户端，支持中文指令、常见应用启动和桌面操作。
+- 一次授权，全自动执行，或选择逐项确认模式。
+- 支持 OpenAI、Anthropic、Gemini、OpenRouter 及本机兼容视觉模型服务。
+- 通过 Windows DPAPI 加密保存当前用户的 API 密钥。
+- 支持限定应用观察范围、预演、执行日志、暂停恢复和双 Esc 紧急停止。
+
+## 快速开始
+
+1. 根据[构建说明](docs/windows-11-usage.zh-CN.md)生成并安装 Windows x64 MSI，或直接运行源码构建的客户端。
+2. 打开 **模型设置**，选择视觉模型服务，填写模型 ID 和密钥，测试连接。
+3. 输入任务，选择 **预演** 或 **实际操作**。实际操作可勾选 **一次授权，全自动执行**。
+4. 点击 **开始任务**，在客户端查看执行过程和结果。
+
+例如「打开计算器，计算 19 × 23，核对结果」。
+
+## 许可证与项目来源
+
+Freefall Win11 由 [jockeyvv](https://github.com/jockeyvv) 独立维护，基于 MIT 开源项目 [Freefall](https://github.com/walidboulanouar/freefall) 开发。项目保留原始源码、版权声明和 [MIT 许可证](LICENSE)，并提供[原项目文档](README.upstream.md)。
