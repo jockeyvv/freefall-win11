@@ -651,6 +651,75 @@ def test_windows_desktop_replans_when_app_lookup_posts_nothing(monkeypatch, erro
     asyncio.run(run())
 
 
+def test_windows_desktop_reobserves_unverified_typing_before_continuing(monkeypatch):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    planner(monkeypatch, [['type "example.com"', 'press return', 'done "old"'], ['press return'], ['done "new"']], seen)
+
+    async def run():
+        async with client(
+            "drive", platform="windows", drive_consent=True, capabilities=["desktop.pause", "desktop.task_auto"]
+        ) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="enter the address and navigate")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            assert first["line"] == 'type "example.com"'
+            # A frame captured before the failed readback cannot verify the input.
+            await timed_frame(ws, 18, 0.9, "white", captured=0.8)
+            await refuse(ws, first, "input: typed text did not arrive in the focused field")
+            await timed_frame(ws, 19, 2.0, "red", captured=1.8)
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert (second["line"], second["frame_seq"]) == ("press return", 19)
+            assert len(seen) == 2
+            assert "may already be present" in str(seen[1][1])
+            await ack(ws, second)
+            await timed_frame(ws, 20, 3.0, "blue", captured=2.8)
+            last = (await until(ws, "computer.commands"))["cmds"][0]
+            assert last["line"] == 'done "new"'
+            await ack(ws, last)
+            await until(ws, "task.updated", state="done")
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "error, recoveries",
+    [
+        ("input: typed text did not arrive in the focused field", MAX_RECOVERIES),
+        ("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released", 0),
+        ("interrupted: user input while typing", 0),
+    ],
+)
+def test_windows_desktop_unverified_typing_recovery_is_bounded(monkeypatch, error, recoveries):
+    as_brain_host(monkeypatch, "windows")
+    seen = []
+    turns = [[f'type "entry {i}"', 'done "old"'] for i in range(recoveries + 1)]
+    planner(monkeypatch, turns, seen)
+
+    async def run():
+        async with client(
+            "drive", platform="windows", drive_consent=True, capabilities=["desktop.pause", "desktop.task_auto"]
+        ) as (ws, s):
+            s.cfg.provider = "openrouter:test/planner"
+            s.cfg.verify_done = False
+            s.cfg.early_done_threshold = None
+            s.cfg.replan_check = False
+            await send(ws, "input.text.append", text="fill the entry")
+            for i in range(recoveries + 1):
+                command = (await until(ws, "computer.commands"))["cmds"][0]
+                assert command["line"] == f'type "entry {i}"'
+                await refuse(ws, command, error)
+                if i < recoveries:
+                    await timed_frame(ws, 18 + i, 2.0 + i, "red", captured=1.8 + i)
+            await until(ws, "task.updated", state="stopped")
+            assert len(seen) == recoveries + 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("mode", ["background", "drive"])
 def test_an_opened_apps_name_never_changes_the_shared_app_or_the_excluded_apps(monkeypatch, mode):
     """A localized name only changes which app `open` targets. What the client

@@ -6,7 +6,7 @@ Windows 11 桌面操作 Agent · 自然语言任务 · 视觉驱动 · 一次授
 
 [简体中文](README.zh-CN.md) · [Usage and build guide (中文)](docs/windows-11-usage.zh-CN.md) · [Validation notes (中文)](docs/windows-11-validation.zh-CN.md) · [MIT License](LICENSE)
 
-**Current Windows edition: 0.3.8**
+**Current Windows edition: 0.3.9**
 
 Freefall Win11 lets you describe a desktop task in natural language. It observes the screen, plans each step with a vision model, and operates installed Windows applications using native mouse and keyboard controls.
 
@@ -23,7 +23,7 @@ Freefall Win11 lets you describe a desktop task in natural language. It observes
 
 ## Getting started
 
-1. Build and install the Windows x64 MSI using the [build guide](docs/windows-11-usage.zh-CN.md), or run the desktop client from source.
+1. [Download the recommended per-user Windows x64 MSI](https://github.com/jockeyvv/freefall-win11/releases/latest) from Releases and install it. You can also build from source using the [build guide](docs/windows-11-usage.zh-CN.md).
 2. Open **Model settings (模型设置)**, enter your vision model ID and API key, and test the connection.
 3. Enter a task in natural language and choose preview or live execution. For live operation, select your preferred authorization mode.
 4. Start the task. The desktop client displays progress and verification messages.

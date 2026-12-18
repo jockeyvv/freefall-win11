@@ -350,6 +350,9 @@ impl DesktopFrames {
         }
         if self.mode == Mode::Drive {
             ensure_observable()?;
+            if before.is_none() {
+                return Ok(false);
+            }
         }
         let layout = if self.mode.posts_nothing() {
             Vec::new()
@@ -357,17 +360,17 @@ impl DesktopFrames {
             raw_windows()
         };
         let sent = client.capture_once_with(|| {
+            // 只发送抓取期间前台和用户输入计数均保持一致的 Drive 画面。
+            // 网络发送期间若再有变化，派发时比较这份已核验的快照即可。
             !controls.inhibit.load(Ordering::Acquire)
                 && session_unlocked()
                 && !foreground_identity().is_some_and(|window| Some(window.pid) == self.panel_pid)
+                && (self.mode != Mode::Drive || FrameDestination::current() == before)
         })?;
         let mut windows = self.windows.borrow_mut();
         windows.retain(|id, _| client.retains_frame(*id));
         self.layouts.retain(|id, _| client.retains_frame(*id));
-        if sent
-            && let (Some(id), Some(window)) = (client.latest_frame_seq(), before)
-            && FrameDestination::current() == Some(window)
-        {
+        if sent && let (Some(id), Some(window)) = (client.latest_frame_seq(), before) {
             windows.insert(id, window);
             self.layouts.insert(id, layout);
         }
@@ -695,8 +698,16 @@ fn task_loop<T: Transport>(
                     Some("open_not_found") => "未执行：应用名称未在系统目录找到",
                     Some("open_ambiguous") => "未执行：应用名称不唯一",
                     Some("stale_target") => "未执行：目标窗口或画面已变化",
+                    Some("no_frame_mapping") => "未执行：目标画面已过期",
                     Some("paused_target") => "未执行：任务已暂停或正在停止",
                     Some("interrupted") => "未执行：桌面状态变化或执行已中断",
+                    Some("off_target_window") => "未执行或已中断：操作期间目标窗口发生变化",
+                    Some("input")
+                        if result.error.as_deref() == Some("input: typed text did not arrive in the focused field") =>
+                    {
+                        "输入已发送，但文本回读不匹配"
+                    }
+                    Some("input") => "输入失败：Windows 未能完成或释放输入，请检查当前窗口",
                     _ => "未执行或未通过核验",
                 },
                 (true, Some("dry-run")) => "已预演",

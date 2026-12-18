@@ -12,12 +12,48 @@ Add-Type @'
 using System;
 using System.Runtime.InteropServices;
 public static class TestWindows {
+  [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int command);
   [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint message, IntPtr wparam, IntPtr lparam);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hwnd, uint message, IntPtr wparam, string lparam);
+  [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  [DllImport("user32.dll")] private static extern int GetWindowLongW(IntPtr hwnd, int index);
+  [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+  [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Point point);
+  [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+  [DllImport("user32.dll")] private static extern bool GetCursorPos(out Point point);
+  [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint dx, uint dy, uint data, UIntPtr extra);
+
+  public static void Activate(IntPtr hwnd) {
+    SetForegroundWindow(hwnd);
+    if (GetForegroundWindow() == hwnd) return;
+    // Windows can reject SetForegroundWindow from a background test runner.
+    // Bring only the test window forward, and click its title bar only when
+    // the physical hit test still identifies that exact window.
+    const uint flags = 0x0010 | 0x0001 | 0x0002 | 0x0040;
+    bool wasTopmost = (GetWindowLongW(hwnd, -20) & 8) != 0;
+    Point original;
+    if (!GetCursorPos(out original)) return;
+    if (!SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, flags)) return;
+    try {
+      Rect rect;
+      if (!GetWindowRect(hwnd, out rect)) return;
+      Point point = new Point { X = (rect.Left + rect.Right) / 2, Y = rect.Top + 15 };
+      if (GetAncestor(WindowFromPoint(point), 2) != hwnd || !SetCursorPos(point.X, point.Y)) return;
+      Point actual;
+      if (!GetCursorPos(out actual) || actual.X != point.X || actual.Y != point.Y || GetAncestor(WindowFromPoint(actual), 2) != hwnd) return;
+      mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+      mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+    } finally {
+      SetCursorPos(original.X, original.Y);
+      if (!wasTopmost) SetWindowPos(hwnd, new IntPtr(-2), 0, 0, 0, 0, flags);
+    }
+  }
 }
 '@
 
@@ -48,7 +84,7 @@ function Invoke-Button($Root, [string]$Name) {
 function Confirm-Window([string]$Title, [string]$Choice) {
     $dialog = Wait-For $Title { Find-Uia ([Windows.Automation.AutomationElement]::RootElement) $Title $true }
     if ($dialog.Current.ProcessId -ne $app.Id) { throw '检测到其他程序的同名窗口。' }
-    $null = [TestWindows]::SetForegroundWindow([IntPtr]$dialog.Current.NativeWindowHandle)
+    [TestWindows]::Activate([IntPtr]$dialog.Current.NativeWindowHandle)
     Invoke-Button $dialog $Choice
     $null = Wait-For "$Title 关闭" { !(Find-Uia ([Windows.Automation.AutomationElement]::RootElement) $Title $true) }
 }
@@ -60,7 +96,7 @@ $target = $app = $null
 try {
     $target = Start-Process -FilePath $fixture -ArgumentList '--test-window' -WindowStyle Normal -PassThru
     $targetHandle = Wait-For '工作窗口夹具' { $target.Refresh(); if ($target.MainWindowHandle -ne [IntPtr]::Zero) { $target.MainWindowHandle } }
-    $null = [TestWindows]::SetForegroundWindow($targetHandle)
+    [TestWindows]::Activate($targetHandle)
     $null = Wait-For '工作窗口在前台' { [TestWindows]::GetForegroundWindow() -eq $targetHandle }
     $app = Start-Process -FilePath $desktop -WindowStyle Normal -PassThru
     $panelHandle = Wait-For '桌面客户端窗口' { $app.Refresh(); if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $app.MainWindowHandle } }
@@ -80,19 +116,19 @@ try {
         if ($named) { $named } else { Find-Uia $panel '预演（Dry-run）' }
     }
     $null = [TestWindows]::SendMessage([IntPtr]$mode.Current.NativeWindowHandle, 0x014E, [IntPtr]1, $null)
-    $null = [TestWindows]::SetForegroundWindow($panelHandle)
+    [TestWindows]::Activate($panelHandle)
     $null = Wait-For '面板在前台' { [TestWindows]::GetForegroundWindow() -eq $panelHandle }
     Invoke-Button $panel '开始任务'
     Confirm-Window '授权本次全自动任务' '允许'
     $null = Wait-For '屏幕授权关闭后恢复工作窗口' { [TestWindows]::GetForegroundWindow() -eq $targetHandle }
     $null = [TestWindows]::ShowWindow($panelHandle, 9)
-    $null = [TestWindows]::SetForegroundWindow($panelHandle)
+    [TestWindows]::Activate($panelHandle)
     $null = Wait-For '恢复面板后自动暂停' { Find-Uia $panel '继续' }
     Invoke-Button $panel '继续'
     # 继续会最小化面板，恢复后再从面板触发急停。
     $null = Wait-For '继续后面板已最小化' { [TestWindows]::IsIconic($panelHandle) }
     $null = [TestWindows]::ShowWindow($panelHandle, 9)
-    $null = [TestWindows]::SetForegroundWindow($panelHandle)
+    [TestWindows]::Activate($panelHandle)
     $panel = [Windows.Automation.AutomationElement]::FromHandle($panelHandle)
     Invoke-Button $panel '紧急停止'
     $null = Wait-For '安全停止状态' { Find-Uia $panel '已停止' }

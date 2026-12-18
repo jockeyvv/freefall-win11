@@ -217,6 +217,14 @@ fn fixture() -> Fixture {
     }
 }
 
+fn activate_fixture(fixture: &Fixture) {
+    let window = win::probe::raw_windows()
+        .into_iter()
+        .find(|window| window.pid == fixture.pid && window.on_screen())
+        .expect("the test fixture window is visible");
+    activate_test_window(win::probe::hwnd(window.hwnd));
+}
+
 /// Records every tree the real backend returns.
 struct RecordingAx {
     inner: Box<dyn Accessibility>,
@@ -422,11 +430,15 @@ fn the_hooks_see_the_users_escape_twice_and_ignore_the_agents() {
     if !enabled() {
         return;
     }
+    win::init().unwrap();
+    let fx = fixture();
+    activate_fixture(&fx);
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_ESCAPE,
     };
     let monitor = win::monitor::Monitor::start().unwrap();
     let esc = |extra: usize| {
+        assert_eq!(win::probe::foreground_identity().map(|window| window.pid), Some(fx.pid));
         let key = |flags| INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
@@ -479,6 +491,7 @@ fn drive_holds_are_tracked_released_and_kept_on_the_target() {
         }
     };
     assert_eq!(target.pid, fx.pid);
+    activate_fixture(&fx);
     let mut b = win::backends(Some(target), false).unwrap();
     // SAFETY: reads key state only.
     let lshift_down = || unsafe { GetAsyncKeyState(0xA0) } < 0;
@@ -774,4 +787,135 @@ fn drive_typing_readback_verifies_arrived_text_and_skips_passwords() {
     let err = b.input.post(&type_text("nope"), Mode::Drive, Some(target)).unwrap_err();
     assert!(err.contains("did not arrive"), "{err}");
     assert!(!err.contains("nope") && !err.contains("locked"), "{err}");
+}
+
+/// Optional browser-specific regression on a fresh Chrome profile and a local page.
+#[test]
+fn chrome_address_bar_navigates_to_local_page() {
+    let Some(chrome) = std::env::var_os("FREEFALL_CHROME_E2E") else {
+        return;
+    };
+    use freefall_client_core::plan::PlannedEvent;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationValuePattern, UIA_ValuePatternId,
+    };
+
+    win::init().unwrap();
+    win::monitor::ensure_observable().unwrap();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let profile = repo()
+        .join(".scratch")
+        .join(format!("chrome-e2e-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&profile).unwrap();
+    let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://{}/freefall-check", server.local_addr().unwrap());
+    server.set_nonblocking(true).unwrap();
+    let page = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            if let Ok((mut stream, _)) = server.accept() {
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut request = [0; 4096];
+                let n = stream.read(&mut request).unwrap_or(0);
+                let body = "<title>Freefall Browser Check</title><p>Local browser fixture</p>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if request[..n].starts_with(b"GET /freefall-check ") {
+                    stream.write_all(response.as_bytes()).unwrap();
+                    return true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    });
+    let browser = Proc(
+        Command::new(chrome)
+            .arg(format!("--user-data-dir={}", profile.display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                "--disable-component-update",
+                "--disable-sync",
+                "--disable-extensions",
+                "--new-window",
+                "about:blank",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = browser.0.id();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let window = loop {
+        if let Some(window) = win::probe::raw_windows()
+            .into_iter()
+            .find(|w| w.pid == pid && w.on_screen() && w.class == "Chrome_WidgetWin_1")
+        {
+            break window.hwnd;
+        }
+        assert!(Instant::now() < deadline, "test Chrome window did not appear");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    activate_test_window(win::probe::hwnd(window));
+    let target = TargetBinding {
+        pid,
+        start_time: win::probe::start_time(pid).unwrap(),
+    };
+    let _monitor = win::monitor::Monitor::start().unwrap();
+    let mut backend = win::backends(Some(target), false).unwrap();
+    let down = |key: &str| PlannedEvent::KeyDown { key: key.into() };
+    let up = |key: &str| PlannedEvent::KeyUp { key: key.into() };
+    backend
+        .input
+        .post(
+            &[down("ctrl"), down("l"), up("l"), up("ctrl")],
+            Mode::Drive,
+            Some(target),
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let result = backend.input.post(
+        &[PlannedEvent::Unicode { text: url.clone() }],
+        Mode::Drive,
+        Some(target),
+    );
+    eprintln!("Chrome address typing: {result:?}");
+    if let Err(error) = result {
+        assert_eq!(error, "input: typed text did not arrive in the focused field");
+    }
+    // Independently re-read the address after typing, before submitting it.
+    // Never send Return unless the address is the isolated local test URL.
+    let uia: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.unwrap();
+    let field = unsafe { uia.GetFocusedElement() }.unwrap();
+    assert_eq!(unsafe { field.CurrentProcessId() }.unwrap() as u32, pid);
+    let value = unsafe { field.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) }.unwrap();
+    let address = unsafe { value.CurrentValue() }.unwrap().to_string();
+    assert!(
+        address == url || address == url.trim_start_matches("http://"),
+        "test address did not arrive: {address:?}"
+    );
+    backend
+        .input
+        .post(&[down("return"), up("return")], Mode::Drive, Some(target))
+        .unwrap();
+    assert!(page.join().unwrap(), "the browser did not request the local test page");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !win::probe::title(window).contains("Freefall Browser Check") {
+        assert!(
+            Instant::now() < deadline,
+            "the browser did not display the local test page"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

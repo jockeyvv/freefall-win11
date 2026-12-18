@@ -4,7 +4,7 @@
 
 [English](README.md) · [使用与构建说明](docs/windows-11-usage.zh-CN.md) · [版本与验证记录](docs/windows-11-validation.zh-CN.md) · [MIT 许可证](LICENSE)
 
-当前 Windows 版本为 **0.3.8**。
+当前 Windows 版本为 **0.3.9**。
 
 用自然语言描述任务，Agent 通过视觉模型观察 Windows 桌面，并使用鼠标、键盘与系统接口自动操作应用，核对任务结果。
 
@@ -18,7 +18,7 @@
 
 ## 快速开始
 
-1. 根据[构建说明](docs/windows-11-usage.zh-CN.md)生成并安装 Windows x64 MSI，或直接运行源码构建的客户端。
+1. 从 [Releases 下载最新版 Windows x64 MSI](https://github.com/jockeyvv/freefall-win11/releases/latest)，推荐当前用户版。也可根据[构建说明](docs/windows-11-usage.zh-CN.md)从源码构建。
 2. 打开 **模型设置**，选择视觉模型服务，填写模型 ID 和密钥，测试连接。
 3. 输入任务，选择 **预演** 或 **实际操作**。实际操作可勾选 **一次授权，全自动执行**。
 4. 点击 **开始任务**，在客户端查看执行过程和结果。

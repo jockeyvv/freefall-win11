@@ -60,6 +60,7 @@ namespace Freefall.Desktop
         {
             credentialCache = cache;
             Text = "Freefall 桌面操作";
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Font = new Font("Microsoft YaHei UI", 10.0f);
             BackColor = Surface;
             ForeColor = Ink;

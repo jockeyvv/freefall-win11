@@ -84,12 +84,12 @@ $env:FREEFALL_PYTHON = (Resolve-Path .venv\Scripts\python.exe).Path
 
 ```powershell
 $Python313 = 'C:\Path\To\Python313\python.exe'
-pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.8
-& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.8-x64.msi
-pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.8 -CurrentUser
-& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.8-x64-user.msi
+pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.9
+& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.9-x64.msi
+pwsh -File clients/windows/packaging/build-msi.ps1 -HostPython $Python313 -Version 0.3.9 -CurrentUser
+& $Python313 scripts/ci/check_msi.py tables clients/windows/packaging/out/Freefall-0.3.9-x64-user.msi
 ```
 
 构建脚本校验嵌入式 Python 的归档哈希、签名和依赖锁。安装包位于 `clients/windows/packaging/out/`，项目生成的 GUI、Rust 客户端与最终 MSI 未签名。在无现有 Freefall 安装的环境中，可运行 `clients/windows/packaging/check-msi.ps1 -Msi <安装包绝对路径>` 验证安装、开始菜单条目、内置 Brain 和卸载。验收当前用户版使用普通账户，验收计算机级版本需要管理员权限。
 
-旧安装包或暂存运行时被进程占用时，构建命令可增加 `-OutputSubdirectory release-0.3.8`，在 `out/release-0.3.8/` 内独立构建。
+旧安装包或暂存运行时被进程占用时，构建命令可增加 `-OutputSubdirectory release-0.3.9`，在 `out/release-0.3.9/` 内独立构建。

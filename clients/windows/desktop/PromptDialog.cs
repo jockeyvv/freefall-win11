@@ -24,6 +24,7 @@ namespace Freefall.Desktop
             var watch = Stopwatch.StartNew();
             approval = new Approval(seconds, () => watch.Elapsed.TotalSeconds);
             Text = title;
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
             Font = new Font("Microsoft YaHei UI", 10.0f);
             AutoScaleMode = AutoScaleMode.Dpi;
             ClientSize = new Size(600, 330);

@@ -360,8 +360,16 @@ class WireSink(Executor):
             return ExecResult(cmd, error=s.held_message())
         s.sent_cmd_id = s.cmd_id
         reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        at = (reply or {}).get("at")
+        client_t = (
+            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
+        )
         if not reply or reply.get("ok") is not True:
-            return ExecResult(cmd, error=(reply or {}).get("error") or "no acknowledgement")
+            error = (reply or {}).get("error") or "no acknowledgement"
+            if error == "input: typed text did not arrive in the focused field":
+                # Input was posted; the acknowledgement marks the end of readback.
+                return ExecResult(cmd, error=error, posted_client_t=client_t)
+            return ExecResult(cmd, error=error)
         if cmd.verb in MUTATING:
             acked = s.clock.now()
             s.acted.append((acked, cmd.verb, cmd.raw))
@@ -380,10 +388,6 @@ class WireSink(Executor):
             await s.emit("say", text=CLIPBOARD_NOTICE)
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
-        at = reply.get("at")
-        client_t = (
-            float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
-        )
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
         if cmd.verb == "open" and s.mode == "drive" and isinstance(observed, dict):
@@ -627,7 +631,39 @@ class SessionBrain(Brain):
                     "no fresh frame after stale confirmation",
                 )
             elif error == "stale_target":
-                await self._wait_replan_frame(lambda f: f.seq > frame.seq, "no fresh frame")
+                if "desktop.pause" in s.capabilities:
+                    self.feedback.append("The target changed before the operation ran. Re-plan from the new screenshot.")
+                    await self._wait_replan_frame(
+                        lambda f: f.seq > frame.seq and f.meta.get("meta_received"),
+                        "no fresh frame after stale target",
+                    )
+                else:
+                    await self._wait_replan_frame(lambda f: f.seq > frame.seq, "no fresh frame")
+            elif (
+                cmd.verb == "type"
+                and s.mode == "drive"
+                and s.platform == "windows"
+                and "desktop.pause" in s.capabilities
+                and error == "input: typed text did not arrive in the focused field"
+                and self._recoveries < MAX_RECOVERIES
+            ):
+                # SendInput completed, but UI Automation could not verify the field.
+                # Some or all text may have arrived, so discard the rest of the
+                # turn and let the planner inspect the field before acting again.
+                self._recoveries += 1
+                self.feedback.append(
+                    "The typed text could not be verified. Some or all of it may already be present. "
+                    "Inspect the new screenshot and correct the field only if necessary before continuing. "
+                    "Do not repeat the typing blindly."
+                )
+                await self._wait_replan_frame(
+                    lambda f: (
+                        f.seq > frame.seq
+                        and f.meta.get("meta_received")
+                        and shows_after(f, self._last_dispatch_t, self._last_dispatch_client_t)
+                    ),
+                    "no fresh frame after unverified typing",
+                )
             elif (
                 cmd.verb == "open"
                 and s.mode == "drive"

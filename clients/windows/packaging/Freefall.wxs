@@ -46,6 +46,8 @@
          fails the build (WIX0091, duplicate property). -->
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/walidboulanouar/freefall" />
     <Property Id="ARPHELPLINK" Value="https://github.com/walidboulanouar/freefall/issues" />
+    <Icon Id="FreefallIcon.exe" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="FreefallIcon.exe" />
 
     <!-- Windows Installer 根据安装范围解析 ProgramFiles64Folder。
          当前用户使用本地 Programs 下的独立目录，从而生成独立文件组件标识。 -->
@@ -70,6 +72,7 @@
                   Name="Freefall"
                   Description="打开 Freefall 桌面客户端"
                   Target="[INSTALLFOLDER]bin\freefall-desktop.exe"
+                  Icon="FreefallIcon.exe" IconIndex="0"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKCU" Key="Software\Freefall" Name="$(var.ShortcutKey)" Type="integer" Value="1" KeyPath="yes" />
       </Component>
